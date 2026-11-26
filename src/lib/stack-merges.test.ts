@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CheckRunSummary, PrStages, StackReadiness } from './model';
 import type { RpcMethod, RpcMethods } from './rpc';
 import {
@@ -494,6 +494,11 @@ describe('advanceStackMerge', () => {
 
 describe('mergeStackWhenReady', () => {
   const STACK = { repo: REPO, number: 42, prs: merge().prs, trunk: 'main', method: 'MERGE', expectedHeadOid: 'h42' } as const;
+  // GitHub's refusal while it finishes another stack operation, in its words on offstreetparking/core, 2026-11-25.
+  const BUSY = 'Another stack operation is in progress. Please try again.';
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   /** The page's data source as far as "Merge when ready" goes: GitHub's answer to auto-merge, and the stack merges started. */
   const source = (setAutoMerge: () => Promise<void>) => {
     const started: StackMergeRequest[] = [];
@@ -533,6 +538,69 @@ describe('mergeStackWhenReady', () => {
       throw new Error('Pull request is in clean status');
     });
     await expect(mergeStackWhenReady('PR_42', STACK, page)).rejects.toThrow('Pull request is in clean status');
+    expect(page.started).toEqual([]);
+  });
+
+  it('asks again while GitHub finishes another stack operation, 2 s later, then 1.5 times as long after, saying so once, and leaves the stack to GitHub once it accepts', async () => {
+    vi.useFakeTimers();
+    const page = source(async () => {
+      if (page.asked.length <= 2) throw new Error(BUSY);
+    });
+    const onBusy = vi.fn();
+    const turningOn = mergeStackWhenReady('PR_42', STACK, page, { onBusy });
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(page.asked).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(3_001);
+    await expect(turningOn).resolves.toBe('github');
+    expect(page.asked).toEqual([
+      ['PR_42', true, 'MERGE'],
+      ['PR_42', true, 'MERGE'],
+      ['PR_42', true, 'MERGE'],
+    ]);
+    expect(onBusy).toHaveBeenCalledTimes(1);
+    expect(page.started).toEqual([]);
+  });
+
+  it("gives the page GitHub's refusal once GitHub has been busy with another stack operation for 3 minutes, asking every 15 s at most until then", async () => {
+    vi.useFakeTimers();
+    const page = source(async () => {
+      throw new Error(BUSY);
+    });
+    const refused = expect(mergeStackWhenReady('PR_42', STACK, page)).rejects.toThrow(BUSY);
+    // Asked at 0, 2, 5, 9.5, 16.25 and 26.375 s, then every 15 s: the 16th at 176.375 s.
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(page.asked).toHaveLength(16);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await refused;
+    expect(page.asked).toHaveLength(17);
+    expect(page.started).toEqual([]);
+  });
+
+  it('merges the stack itself where GitHub, done with another stack operation, then says the repository has no stack auto-merge', async () => {
+    vi.useFakeTimers();
+    const page = source(async () => {
+      throw new Error(page.asked.length === 1 ? BUSY : 'Stack auto-merge is not enabled.');
+    });
+    const turningOn = mergeStackWhenReady('PR_42', STACK, page);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(turningOn).resolves.toBe('carbonlayer');
+    expect(page.asked).toHaveLength(2);
+    expect(page.started).toEqual([{ ...STACK, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true }]);
+  });
+
+  it('stops asking when told to while it waits for GitHub to finish another stack operation, rejecting with the reason given, and sends nothing more', async () => {
+    vi.useFakeTimers();
+    const page = source(async () => {
+      throw new Error(BUSY);
+    });
+    const stop = new AbortController();
+    const turningOn = mergeStackWhenReady('PR_42', STACK, page, { signal: stop.signal });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const reason = new Error('Turned off');
+    stop.abort(reason);
+    await expect(turningOn).rejects.toBe(reason);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(page.asked).toHaveLength(1);
     expect(page.started).toEqual([]);
   });
 });

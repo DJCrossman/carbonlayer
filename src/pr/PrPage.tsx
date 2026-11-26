@@ -142,6 +142,11 @@ function PrView({
   const descriptionSelection = useRef<string | null>(null);
   // The new-comment box at the foot of the activity, where the description's Quote reply goes, as a comment's does.
   const composer = useRef<CommentBox | null>(null);
+  // The last change of "Merge when ready", which may still be asking GitHub to turn it on while GitHub finishes another
+  // stack operation (setMergeWhenReady): the reader's next change, or leaving the page, stops it asking. `stopped` once it
+  // stopped asking before GitHub took its "on".
+  const autoMergeChange = useRef<{ stop: AbortController; stopped: boolean; done?: Promise<boolean> } | null>(null);
+  useEffect(() => () => autoMergeChange.current?.stop.abort(), []);
   const [legendHidden, setLegendHidden] = useState(() => {
     try {
       return localStorage.getItem('gg:pr-legend-hidden') === '1';
@@ -327,9 +332,12 @@ function PrView({
    * "Merge when ready" turned on or off, or its method changed: GitHub's auto-merge, as GitHub's merge box sets it. For a
    * PR of a GitHub-native stack whose repository GitHub refuses its stack auto-merge, CarbonLayer merges the stack when it
    * is ready instead (mergeStackWhenReady); turning that off cancels it, with nothing on GitHub to undo, and another
-   * method merges the same PRs with it.
+   * method merges the same PRs with it. While GitHub finishes another stack operation, CarbonLayer asks it again with
+   * the switch on, saying so once, and the switch can be changed meanwhile: that, or leaving the page, stops it asking.
    */
   async function setMergeWhenReady(enabled: boolean, method: MergeMethod): Promise<boolean> {
+    const before = autoMergeChange.current;
+    before?.stop.abort();
     if (mergingWhenReady) {
       const { repo, number, prs, trunk, expectedHeadOid, ignoreOptionalChecks, rebaseFirst } = mergingWhenReady;
       try {
@@ -344,9 +352,18 @@ function PrView({
     // Another method for an auto-merge already on: turned off, then on again with it.
     const switching = enabled && pr.autoMerge !== null && pr.autoMerge.method !== method;
     setEdits((current) => ({ ...current, autoMerge: enabled ? method : false }));
-    return mutate(
+    const change: { stop: AbortController; stopped: boolean; done?: Promise<boolean> } = { stop: new AbortController(), stopped: false };
+    // Settled once GitHub has said it is busy, so the switch can be changed again while CarbonLayer asks again.
+    const busy = Promise.withResolvers<boolean>();
+    const done = mutate(
       STAGES_A_WRITE_CHANGES['pr.setAutoMerge'],
       async () => {
+        // The change this one stopped may have a request on its way still, which GitHub may take: this one goes once
+        // that has its answer, so it turns off or replaces what GitHub took rather than leave it on behind the reader.
+        await before?.done;
+        // Turned off while CarbonLayer was still asking GitHub to turn it on, which GitHub never took: there is nothing on
+        // GitHub to turn off, and GitHub's own page never sends that.
+        if (!enabled && before?.stopped) return;
         if (switching) await source.setAutoMerge(pr.id, false, method);
         if (!enabled || pr.stack.source !== 'native') return source.setAutoMerge(pr.id, enabled, method);
         // The open PRs from the bottom of the stack through this one, which GitHub's stack auto-merge would cover.
@@ -355,13 +372,28 @@ function PrView({
           pr.id,
           { repo: pr.repo, number: pr.number, prs: merging.map(({ number, title }) => ({ number, title })), trunk: pr.stack.trunk, method, expectedHeadOid: pr.headOid },
           source,
-        );
+          {
+            signal: change.stop.signal,
+            onBusy: () => {
+              showToast('GitHub is finishing another stack operation. Merge when ready turns on as soon as it can.');
+              busy.resolve(true);
+            },
+          },
+        ).catch((reason: unknown) => {
+          // Stopped by the reader's next change, or by leaving the page: neither a failure nor anything to undo.
+          if (!change.stop.signal.aborted) throw reason;
+          change.stopped = true;
+          return null;
+        });
         // CarbonLayer's own shows from the merge the background keeps, not as GitHub's auto-merge.
         if (by === 'carbonlayer') setEdits((current) => ({ ...current, autoMerge: null }));
       },
       'Could not change Merge when ready',
       { undo: () => setEdits((current) => ({ ...current, autoMerge: null })) },
     );
+    change.done = done;
+    autoMergeChange.current = change;
+    return Promise.race([done, busy.promise]);
   }
 
   function react(subjectId: string, content: ReactionContent, add: boolean) {

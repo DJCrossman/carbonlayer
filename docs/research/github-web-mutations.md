@@ -56,8 +56,15 @@ No Relay / persisted-query ids and, reactions aside, no `authenticity_token` are
    `pull_request_stacks`, `pull_requests_stacks_view_ui`, `pull_request_stacks_navigation_shortcuts` and
    `pull_request_stacks_show_all_entries_statuses`, none for stack auto-merge, and GitHub's own merge box offered only
    "Squash and merge stack (3)" (disabled) with its merge methods, no auto-merge; CarbonLayer then merges the stack when it
-   is ready itself (ARCHITECTURE.md). Only `enable_auto_merge` remains for a PR alone. Off is
-   `disable_auto_merge`, no body, in a stack too (the stack's section sends it, analytics
+   is ready itself (ARCHITECTURE.md). By 2026-11-25 core accepts it (VERIFIED: GitHub's `auto_squash_enabled` events on
+   offstreetparking/core#10684–#10735, a 12-PR stack). GitHub also refuses it for a while with a non-2xx `{ "error":
+   "Another stack operation is in progress. Please try again." }` (VERIFIED 2026-11-25 on that stack: #10683 merged at
+   21:32:05, GitHub retargeted #10684 to main at 21:32:08, a local restack force-pushed all 12 branches at 21:32:10–18,
+   GitHub accepted it from #10684 at 21:32:23 and from #10685 at 21:32:29, refused at least one attempt between 21:32:29
+   and 21:34:02, and accepted the same request from #10735 at 21:34:02 with 6 of its checks still running): running
+   checks are not what it refuses. Which operation held the lock (the restack's pushes, GitHub's retarget or the enqueue
+   before) is UNVERIFIED; CarbonLayer asks again (ARCHITECTURE.md). Only `enable_auto_merge` remains for a PR alone.
+   Off is `disable_auto_merge`, no body, in a stack too (the stack's section sends it, analytics
    `stacks_direct_merge_section.disable_auto_merge`). Before confirming, a stack's confirm says "Auto-merge will be
    enabled for the following pull requests. This will replace any existing auto-merge selections in the stack." over the
    stack's entries up to this one that are neither merged nor queued; once on, the merge box says "This pull request and N

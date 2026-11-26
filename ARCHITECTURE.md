@@ -508,9 +508,14 @@ under way has asks first ("Start over"), and replaces it. The fixtures' data sou
 merge that merges a moment later (one merging when ready waits until it is dropped). "Merge when ready" on a PR of a
 native stack turns auto-merge on the way GitHub's stack does, `enqueue_stack` with `AUTO_MERGE` (`pr.setAutoMerge`), for
 it and the open PRs below it that are not queued, and while it is on the status card says so in GitHub's words; it goes
-off with `disable_auto_merge`, as for a PR alone. While it is on, the stack card's row for each PR it covers reads
-Graphite's "will merge when ready" after its age: the PRs the viewed PR's merge box marks (each STACK entry's
-`pull.isInAutoMergeRange`, `autoMergeRange` in `mergeState`), which the page puts on the stack's entries
+off with `disable_auto_merge`, as for a PR alone. While GitHub finishes another stack operation it refuses that request
+("Another stack operation is in progress. Please try again.", seen right after a merge below and a restack, not for
+running checks): CarbonLayer asks again, 2 s later and then each time 1.5 times as long after, up to 15 s, for 3 minutes
+before it shows GitHub's refusal as any other, with the switch on and a toast saying so once; turning the switch off,
+another method or leaving the page stops it asking, and that change goes once a request still on its way has its answer
+(turning it off sends nothing where GitHub never took the "on"). While it is on, the stack card's row for each PR it
+covers reads Graphite's "will merge when ready" after its age: the PRs the viewed PR's merge box marks (each STACK
+entry's `pull.isInAutoMergeRange`, `autoMergeRange` in `mergeState`), which the page puts on the stack's entries
 (`StackEntry.willMergeWhenReady`), so they follow the switch as the merge box reloads.
 
 Where GitHub refuses its stack auto-merge to the repository, in its words "Stack auto-merge is not enabled." (matched

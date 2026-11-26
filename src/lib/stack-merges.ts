@@ -222,19 +222,49 @@ export function isUnderWay(merge: StackMerge): boolean {
  * instead, in the background: a stack merge `whenReady`, which goes by GitHub's own merge rules and also waits for every
  * optional check to finish (one that fails does not hold it, as on GitHub), rebases the stack before it merges only where
  * GitHub says it must be rebased (whatTheStackWaitsFor), and merges with the commit GitHub proposes
- * then. Any other refusal is GitHub's, for the page to
- * show as it does. Resolves with who will merge it.
+ * then. Where GitHub refuses it while it finishes another operation on the stack ("Another stack operation is in
+ * progress. Please try again."), it is asked again, 2 s later, then each time 1.5 times as long after, up to 15 s, for
+ * 3 minutes from that first refusal (`onBusy`), after which GitHub's last refusal is the page's to show; `signal` stops
+ * it asking, before a request and while it waits, rejecting with its reason. Any other refusal is GitHub's, for the
+ * page to show as it does. Resolves with who will merge it.
  */
 export async function mergeStackWhenReady(
   prId: string,
   stack: Pick<StackMergeRequest, 'repo' | 'number' | 'prs' | 'trunk' | 'method' | 'expectedHeadOid'>,
   source: { setAutoMerge(prId: string, enabled: boolean, method: MergeMethod): Promise<void>; startStackMerge(request: StackMergeRequest): Promise<void> },
+  { signal, onBusy }: { signal?: AbortSignal; onBusy?: () => void } = {},
 ): Promise<'github' | 'carbonlayer'> {
-  try {
-    await source.setAutoMerge(prId, true, stack.method);
-    return 'github';
-  } catch (error) {
-    if (!(error instanceof Error && /stack auto-merge is not enabled/i.test(error.message))) throw error;
+  // On offstreetparking/core (2026-11-25) GitHub refused it right after a PR below merged and every branch of the
+  // stack was force-pushed, and took the same request less than two minutes later with checks still running: what it
+  // waits for is another stack operation, not the checks. Which operation held it is UNVERIFIED.
+  let busySince: number | undefined;
+  for (let wait = 2_000; ; wait = Math.min(wait * 1.5, 15_000)) {
+    signal?.throwIfAborted();
+    try {
+      await source.setAutoMerge(prId, true, stack.method);
+      return 'github';
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      if (/stack auto-merge is not enabled/i.test(error.message)) break;
+      if (!/another stack operation is in progress/i.test(error.message)) throw error;
+      if (busySince === undefined) {
+        busySince = Date.now();
+        onBusy?.();
+      }
+      if (Date.now() - busySince >= 3 * 60_000) throw error;
+    }
+    signal?.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, wait);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        },
+        { once: true },
+      );
+    });
   }
   await source.startStackMerge({ ...stack, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true });
   return 'carbonlayer';
