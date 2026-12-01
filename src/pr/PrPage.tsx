@@ -18,6 +18,7 @@ import { isUnderWay, mergeStackWhenReady, type StackMerge, type StackMergeReques
 import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
 import { Icon } from '../ui/Icon';
+import { ProfileLink } from './ProfileLink';
 import { RelativeTime } from '../ui/RelativeTime';
 import { Skeleton } from '../ui/Skeleton';
 import { showToast, ToastHost } from '../ui/Toast';
@@ -844,7 +845,9 @@ function PrHeader({ pr, actions }: { pr: PrDetail; /** The comments button, the 
         <StatePill pr={pr} />
         <span className="pr-meta-author">
           <Avatar user={pr.author} size={18} />
-          <strong>{pr.author.login}</strong>
+          <strong>
+            <ProfileLink user={pr.author} />
+          </strong>
         </span>
         <span className="pr-branches pr-mono" title={`${pr.headRefName} into ${pr.baseRefName}`}>
           <span>{pr.headRefName}</span>

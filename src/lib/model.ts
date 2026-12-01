@@ -370,7 +370,7 @@ export const timelineItemSchema = z.discriminatedUnion('kind', [
     url: z.string(),
   }),
   z.object({ kind: z.literal('force-push'), id: z.string(), actor: z.nullable(userRefSchema), createdAt: z.string(), beforeOid: z.string(), afterOid: z.string() }),
-  z.object({ kind: z.literal('review-requested'), id: z.string(), actor: z.nullable(userRefSchema), requested: z.string(), createdAt: z.string() }),
+  z.object({ kind: z.literal('review-requested'), id: z.string(), actor: z.nullable(userRefSchema), requested: userRefSchema, createdAt: z.string() }),
   z.object({ kind: z.enum(['ready-for-review', 'converted-to-draft', 'merged', 'closed', 'reopened']), id: z.string(), actor: z.nullable(userRefSchema), createdAt: z.string() }),
 ]);
 

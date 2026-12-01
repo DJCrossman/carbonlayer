@@ -9,6 +9,7 @@ import { isUnderWay, type StackMerge } from '../lib/stack-merges';
 import { Button } from '../ui/Button';
 import { Card } from '../ui/Card';
 import { Icon, type IconName } from '../ui/Icon';
+import { ProfileLink } from './ProfileLink';
 import { Skeleton } from '../ui/Skeleton';
 import type { CheckReruns } from './check-reruns';
 import { followLink, goToPr } from './navigation';
@@ -213,12 +214,23 @@ function StatusCard({
           </span>
         ) : pr.state === 'MERGED' ? (
           <span className="pr-muted side-status-ended">
-            {endedBy && `${endedBy.login} `}merged into {pr.baseRefName}
+            {endedBy && (
+              <>
+                <ProfileLink user={endedBy} />{' '}
+              </>
+            )}
+            merged into {pr.baseRefName}
             {endedAt && ` on ${new Date(endedAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'medium' })}`}
           </span>
         ) : (
           <span className="pr-muted side-status-ended" title={endedAt ? new Date(endedAt).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'medium' }) : undefined}>
-            This PR was closed {endedBy && `by ${endedBy.login} `}without merging
+            This PR was closed{' '}
+            {endedBy && (
+              <>
+                by <ProfileLink user={endedBy} />{' '}
+              </>
+            )}
+            without merging
           </span>
         )}
         {pr.state === 'MERGED' && pr.viewerCanUpdate && revert === 'idle' && (

@@ -9,6 +9,7 @@ import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
 import { Card } from '../ui/Card';
 import { Icon } from '../ui/Icon';
+import { ProfileLink } from './ProfileLink';
 import { ReviewStatus } from '../ui/ReviewStatus';
 import { showToast } from '../ui/Toast';
 import './reviewers.css';
@@ -119,7 +120,9 @@ export function ReviewersCard({
               ) : (
                 <Avatar user={reviewer.user} size={20} />
               )}
-              <span className="side-person-name">{reviewer.user.login}</span>
+              <span className="side-person-name">
+                <ProfileLink user={reviewer.user} />
+              </span>
               {id && reviewer.canReRequest && (
                 <button
                   className="reviewer-action"

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod/mini';
-import { SIGNED_OUT, embeddedPayload, getJson, request, send } from './session';
+import { SIGNED_OUT, embeddedPayload, getJson, githubReviewer, githubUser, request, send } from './session';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -25,6 +25,30 @@ describe('embeddedPayload', () => {
     expect(() => embeddedPayload(page, 'pullRequestsLayoutRoute', z.object({ pullRequest: z.object({ number: z.string() }) }))).toThrow(
       /^the page's embedded pullRequestsLayoutRoute did not match: .*expected string, received number[\s\S]*pullRequest\.number/,
     );
+  });
+});
+
+describe('githubUser', () => {
+  it("links an account to its page, and a bot to its app's page whichever way its login is spelt", () => {
+    expect(githubUser('ana').url).toBe('https://github.com/ana');
+    expect(githubUser('github-actions[bot]').url).toBe('https://github.com/apps/github-actions');
+    expect(githubUser('app/dependabot').url).toBe('https://github.com/apps/dependabot');
+  });
+
+  it('gives Copilot, which names more than one app and has no page at its login, no page', () => {
+    expect(githubUser('Copilot').url).toBe('');
+  });
+});
+
+describe('githubReviewer', () => {
+  it("links a team to its organization's team page, with no avatar of an account's", () => {
+    expect(githubReviewer('acme/core', { team: true })).toEqual({ login: 'acme/core', avatarUrl: '', url: 'https://github.com/orgs/acme/teams/core' });
+    expect(githubReviewer('core', { team: true, avatarUrl: 'https://avatars/t/90' })).toEqual({ login: 'core', avatarUrl: 'https://avatars/t/90', url: '' });
+  });
+
+  it("links anyone else as an account, a bot's slash notwithstanding", () => {
+    expect(githubReviewer('ana', { team: false })).toEqual(githubUser('ana'));
+    expect(githubReviewer('app/copilot-pull-request-reviewer', { team: false }).url).toBe('https://github.com/apps/copilot-pull-request-reviewer');
   });
 });
 

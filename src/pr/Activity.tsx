@@ -6,6 +6,7 @@ import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
 import { Icon } from '../ui/Icon';
 import { Kbd } from '../ui/Kbd';
+import { ProfileLink } from './ProfileLink';
 import { RelativeTime } from '../ui/RelativeTime';
 import { Skeleton } from '../ui/Skeleton';
 import { Comment } from './Comment';
@@ -164,7 +165,7 @@ export function Activity({
                   return (
                     <li key={entry.id} className="timeline-event">
                       <Icon name="repo-push" size={14} />
-                      <strong>{entry.actor?.login ?? 'Someone'}</strong> force-pushed{' '}
+                      <strong>{entry.actor ? <ProfileLink user={entry.actor} /> : 'Someone'}</strong> force-pushed{' '}
                       <span className="pr-mono">{entry.beforeOid.slice(0, 7)}</span> → <span className="pr-mono">{entry.afterOid.slice(0, 7)}</span>
                       <RelativeTime date={entry.createdAt} />
                     </li>
@@ -173,7 +174,10 @@ export function Activity({
                   return (
                     <li key={entry.id} className="timeline-event">
                       <Icon name="eye" size={14} />
-                      <strong>{entry.actor?.login ?? 'Someone'}</strong> requested review from <strong>{entry.requested}</strong>
+                      <strong>{entry.actor ? <ProfileLink user={entry.actor} /> : 'Someone'}</strong> requested review from{' '}
+                      <strong>
+                        <ProfileLink user={entry.requested} />
+                      </strong>
                       <RelativeTime date={entry.createdAt} />
                     </li>
                   );
@@ -190,7 +194,7 @@ export function Activity({
                   return (
                     <li key={entry.id} className={`timeline-event is-${entry.kind}`}>
                       <Icon name={icon} size={14} />
-                      <strong>{entry.actor?.login ?? 'Someone'}</strong> {text}
+                      <strong>{entry.actor ? <ProfileLink user={entry.actor} /> : 'Someone'}</strong> {text}
                       <RelativeTime date={entry.createdAt} />
                     </li>
                   );

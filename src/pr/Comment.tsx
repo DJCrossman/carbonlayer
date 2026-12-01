@@ -6,6 +6,7 @@ import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
 import { Icon, type IconName } from '../ui/Icon';
 import { Kbd } from '../ui/Kbd';
+import { ProfileLink } from './ProfileLink';
 import { RelativeTime } from '../ui/RelativeTime';
 import { showToast } from '../ui/Toast';
 import { newIssueReferencing, quotableSelection, quoteReply } from './comment-menu';
@@ -153,7 +154,7 @@ export function Comment({
     >
       <div className="pr-comment-header">
         {author && <Avatar user={author} size={compact ? 18 : 20} />}
-        <strong>{author?.login ?? 'ghost'}</strong>
+        <strong>{author ? <ProfileLink user={author} /> : 'ghost'}</strong>
         {action}
         {url ? (
           // Its permalink, as GitHub's time is: a click focuses the comment in place, the address bar holding the link.

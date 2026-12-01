@@ -554,8 +554,8 @@ const detail42: PrDetail = {
       committedAt: '2026-10-07T09:08:00Z',
       url: 'https://github.com/acme/widgets/commit/8c2d4f6',
     },
-    { kind: 'review-requested', id: 'rr-1', actor: mona, requested: 'acme/parcs', createdAt: '2026-10-07T09:12:30Z' },
-    { kind: 'review-requested', id: 'rr-2', actor: mona, requested: 'jlord', createdAt: '2026-10-07T09:12:31Z' },
+    { kind: 'review-requested', id: 'rr-1', actor: mona, requested: parcsTeam, createdAt: '2026-10-07T09:12:30Z' },
+    { kind: 'review-requested', id: 'rr-2', actor: mona, requested: jlord, createdAt: '2026-10-07T09:12:31Z' },
     {
       kind: 'comment',
       id: 'IC_fixture1',
@@ -790,7 +790,7 @@ const detail41: PrDetail = {
       committedAt: '2026-10-06T13:58:00Z',
       url: 'https://github.com/acme/widgets/commit/bead414',
     },
-    { kind: 'review-requested', id: 'rr-41-1', actor: mona, requested: 'hubot', createdAt: '2026-10-06T14:02:30Z' },
+    { kind: 'review-requested', id: 'rr-41-1', actor: mona, requested: hubot, createdAt: '2026-10-06T14:02:30Z' },
     {
       kind: 'review',
       id: 'PRR_fixture41',

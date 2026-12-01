@@ -6,6 +6,7 @@ import type { AssigneeCandidate, PrDetail, UserRef } from '../lib/model';
 import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
 import { Card } from '../ui/Card';
+import { ProfileLink } from './ProfileLink';
 import './reviewers.css';
 
 export function AssigneesCard({
@@ -91,7 +92,9 @@ export function AssigneesCard({
         {pr.assignees.map((user) => (
           <li key={user.login} className="side-person">
             <Avatar user={user} size={20} />
-            <span className="side-person-name">{user.login}</span>
+            <span className="side-person-name">
+              <ProfileLink user={user} />
+            </span>
           </li>
         ))}
       </ul>

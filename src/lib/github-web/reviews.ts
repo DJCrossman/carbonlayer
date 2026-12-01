@@ -6,7 +6,7 @@
 
 import { z } from 'zod/mini';
 import type { ReviewDecision, ReviewerCandidate, ReviewerSummary, TimelineItem } from '../model';
-import { githubUser } from './session';
+import { githubReviewer, githubUser } from './session';
 
 export function reviewersOf(input: {
   requests: ReviewRequestsAnswer | null;
@@ -21,11 +21,9 @@ export function reviewersOf(input: {
     const reviewer = request.reviewer;
     const login = reviewer?.displayLogin ?? reviewer?.login ?? reviewer?.combinedSlug ?? reviewer?.slug;
     if (!reviewer || !login) continue;
-    // Bots carry a `slug` too, so only the type says team. An `org/team` login links to the team page.
+    // Bots carry a `slug` too, so only the type says team.
     const isTeam = reviewer.reviewerType === 'Team' || reviewer.__typename === 'Team';
-    const user = isTeam
-      ? { login, avatarUrl: reviewer.avatarUrl ?? '', url: login.includes('/') ? `https://github.com/orgs/${login.replace('/', '/teams/')}` : '' }
-      : githubUser(login, reviewer.avatarUrl);
+    const user = githubReviewer(login, { team: isTeam, avatarUrl: reviewer.avatarUrl });
     byLogin.set(login, { kind: isTeam ? 'team' : 'user', user, state: 'PENDING', id: reviewer.id ?? undefined, canReRequest: false });
   }
 

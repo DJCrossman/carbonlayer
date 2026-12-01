@@ -85,7 +85,7 @@ describe('timelineFrom', () => {
       createdAt: '2026-09-02T11:00:00.000Z',
       url: 'https://github.com/o/r/pull/1#issuecomment-7',
     });
-    expect(timeline[1]).toMatchObject({ kind: 'review-requested', actor: { login: 'ana' }, requested: 'cy' });
+    expect(timeline[1]).toMatchObject({ kind: 'review-requested', actor: { login: 'ana' }, requested: { login: 'cy', url: 'https://github.com/cy' } });
     expect(timeline[2]).toMatchObject({
       kind: 'review',
       id: 'pullrequestreview-99',
@@ -97,6 +97,21 @@ describe('timelineFrom', () => {
     });
     expect(timeline[3]).toMatchObject({ kind: 'commit', abbreviatedOid: 'abc1234', messageHeadline: 'Fix the widget', author: { login: 'ana' }, committedAt: '2026-09-03T08:00:00.000Z' });
     expect(timeline[4]).toMatchObject({ kind: 'force-push', beforeOid: '1111111', afterOid: '2222222' });
+  });
+
+  it("links a team asked to review to its team page, and a reviewer GitHub's settings asked to their own page", () => {
+    const requests = `
+      <div id="event-7" class="TimelineItem"><div class="TimelineItem-badge"><svg class="octicon octicon-eye"></svg></div>
+        <div class="TimelineItem-body"><a class="author text-bold">ana</a> requested a review from <a href="/orgs/acme/teams/core"><span class="text-bold">acme/core</span></a>
+          <relative-time datetime="2026-09-02T12:00:00Z"></relative-time></div></div>
+      <div id="event-8" class="TimelineItem"><div class="TimelineItem-badge"><svg class="octicon octicon-eye"></svg></div>
+        <div class="TimelineItem-body"><a class="author">cy</a> review requested due to automatic review settings
+          <relative-time datetime="2026-09-02T12:01:00Z"></relative-time></div></div>`;
+    const items = timelineFrom(new DOMParser().parseFromString(requests, 'text/html'), { pageUrl: '', threadIdsByReview: new Map(), commits: new Map() });
+    expect(items.map((item) => (item.kind === 'review-requested' ? [item.actor?.login ?? null, item.requested.login, item.requested.url] : null))).toEqual([
+      ['ana', 'acme/core', 'https://github.com/orgs/acme/teams/core'],
+      [null, 'cy', 'https://github.com/cy'],
+    ]);
   });
 
   it("reads each comment's and review's reactions from its own reaction form, the viewer's by its unreact button", () => {

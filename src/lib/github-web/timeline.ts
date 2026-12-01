@@ -2,7 +2,7 @@
 // `.TimelineItem` per comment, review header, commit or event (events carry an octicon badge).
 
 import { HIDE_REASONS, REACTION_CONTENTS, type HideReason, type Reaction, type TimelineItem } from '../model';
-import { githubUser } from './session';
+import { githubReviewer, githubUser } from './session';
 
 /**
  * The conversation in page order. `threadIdsByReview` links a review (numeric id) to the threads it opened;
@@ -122,12 +122,12 @@ export function timelineFrom(
       const [, beforeOid = '', afterOid = ''] = /\/compare\/([0-9a-f]+)\.\.\.?([0-9a-f]+)/.exec(row.querySelector('a[href*="/compare/"]')?.getAttribute('href') ?? '') ?? [];
       items.push({ kind: 'force-push', id, actor, createdAt, beforeOid, afterOid });
     } else if (/requested (?:an? )?(?:\w+ )?reviews? from/.test(text)) {
-      // The requested reviewer (user or team) is the bold name after the actor.
+      // The requested reviewer (user or team) is the bold name after the actor; a team's is `org/slug`.
       const requested = row.querySelector('.TimelineItem-body .text-bold:not(.author)')?.textContent?.trim();
-      if (requested) items.push({ kind: 'review-requested', id, actor, requested, createdAt });
+      if (requested) items.push({ kind: 'review-requested', id, actor, requested: githubReviewer(requested, { team: requested.includes('/') }), createdAt });
     } else if (/review requested due to/.test(text) && actor) {
       // An automatic request ("Copilot AI balanced review requested due to automatic review settings") names the reviewer as the actor.
-      items.push({ kind: 'review-requested', id, actor: null, requested: actor.login, createdAt });
+      items.push({ kind: 'review-requested', id, actor: null, requested: actor, createdAt });
     } else if (/marked this pull request as ready for review/.test(text)) {
       items.push({ kind: 'ready-for-review', id, actor, createdAt });
     } else if (/marked this pull request as draft/.test(text) || badge.includes('octicon-git-pull-request-draft')) {

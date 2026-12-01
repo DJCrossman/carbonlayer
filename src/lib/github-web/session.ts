@@ -192,9 +192,28 @@ export function embeddedPayload<S extends z.ZodMiniType>(page: Document, routeKe
   return null;
 }
 
-/** A GitHub account by login. GitHub serves every account's avatar at /<login>.png. */
+/**
+ * A GitHub account by login. GitHub serves every account's avatar at /<login>.png and its page at /<login>, except a
+ * bot's: its app's page is /apps/<slug>, whichever way its login is spelt (`<slug>[bot]` or `app/<slug>`), while
+ * /<slug>[bot] is a 404 (both seen 2026-12-01). Copilot names two apps (the reviewer and the coding agent) and /Copilot
+ * is a 404 too; which app's page GitHub links it to is UNVERIFIED, so it has no page (`url` empty) rather than a 404.
+ */
 export function githubUser(login: string, avatarUrl?: string | null): UserRef {
-  return { login, avatarUrl: avatarUrl || `https://github.com/${login}.png?size=40`, url: `https://github.com/${login}` };
+  const avatar = avatarUrl || `https://github.com/${login}.png?size=40`;
+  if (/^copilot$/i.test(login)) return { login, avatarUrl: avatar, url: '' };
+  const appSlug = /^app\/(.+)$/.exec(login)?.[1] ?? /^(.+)\[bot\]$/.exec(login)?.[1];
+  if (appSlug !== undefined) return { login, avatarUrl: avatar, url: `https://github.com/apps/${appSlug}` };
+  return { login, avatarUrl: avatar, url: `https://github.com/${login}` };
+}
+
+/**
+ * Someone asked to review, by login: a team (`org/slug`) is its organization's team page and has no /<login>.png;
+ * anyone else is an account (githubUser). Only the caller can say team, since a bot's login holds a slash too
+ * (`app/<slug>`). A team named by its slug alone has no page to name.
+ */
+export function githubReviewer(login: string, { team, avatarUrl }: { team: boolean; avatarUrl?: string | null }): UserRef {
+  if (!team) return githubUser(login, avatarUrl);
+  return { login, avatarUrl: avatarUrl ?? '', url: login.includes('/') ? `https://github.com/orgs/${login.replace('/', '/teams/')}` : '' };
 }
 
 /** Runs `work` over `items` with at most `limit` requests to GitHub in flight, keeping results in order. */
