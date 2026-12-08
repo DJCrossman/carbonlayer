@@ -37,7 +37,7 @@ import { followLink, goToPr, openOnGitHub } from './navigation';
 import { prDetailFrom, usePrPageData, type PrPageData } from './page-data';
 import { MarkdownPreview, MentionList, SavedReplyList, StageError, Staged, StatePill, type CommentBox } from './primitives';
 import { PrReactions, Reactions, type ChangedReactions } from './Reactions';
-import { QuickApproveDialog, ReviewComposer, type ReviewEvent } from './ReviewComposer';
+import { ReviewComposer, type ReviewEvent } from './ReviewComposer';
 import { ReviewersCard } from './Reviewers';
 import { ShortcutHelp, ShortcutLegend } from './ShortcutHelp';
 import { Sidebar } from './Sidebar';
@@ -128,7 +128,8 @@ function PrView({
   }, []);
   // More actions' menu, open beside whichever of the two shows, as the review popover is.
   const [menuOpen, setMenuOpen] = useState(false);
-  const [quickApprove, setQuickApprove] = useState(false);
+  // An approval r y sent whose answer and reload are still to come (quickApprove).
+  const approving = useRef(false);
   // The method the stack's merge dialog opened with; null while it is closed.
   const [mergingStack, setMergingStack] = useState<MergeMethod | null>(null);
   // Whether the sidebar's merge controls ask to confirm merging this PR alone, as their Merge or the top bar's asks.
@@ -410,6 +411,22 @@ function PrView({
     setReview((current) => ({ ...current, open: true, event: pr.viewerDidAuthor ? 'COMMENT' : event }));
   }
 
+  /**
+   * Approves the PR at once with no comment, as Graphite's r y does. GitHub refuses an author's approval of their own PR,
+   * so there the page says so and sends nothing; a second r y before GitHub has answered the first and the page has loaded
+   * what it changed sends nothing more.
+   */
+  async function quickApprove() {
+    if (pr.viewerDidAuthor) {
+      showToast('You cannot approve your own pull request');
+      return;
+    }
+    if (approving.current) return;
+    approving.current = true;
+    await mutate(STAGES_A_WRITE_CHANGES['pr.review'], () => source.review(pr.id, 'APPROVE', ''), 'Could not approve', { success: `Approved #${pr.number}` });
+    approving.current = false;
+  }
+
   const closeReview = useCallback(() => setReview((current) => ({ ...current, open: false })), []);
 
   const noteActions: NoteActions = {
@@ -478,7 +495,7 @@ function PrView({
       case 'review-approve':
         return openReview('APPROVE');
       case 'quick-approve':
-        return setQuickApprove(true);
+        return void quickApprove();
       case 'edit-reviewers':
         return setReviewerPickerOpen(true);
       case 'rerun-failed-checks':
@@ -503,7 +520,6 @@ function PrView({
         return setHelpOpen((open) => !open);
       case 'close':
         if (mergingStack) return setMergingStack(null);
-        if (quickApprove) return setQuickApprove(false);
         if (helpOpen) return setHelpOpen(false);
         if (review.open) return closeReview();
         return files.closeComposer();
@@ -802,13 +818,6 @@ function PrView({
             proposeCommit={(method) => source.proposedMergeCommit(pr.id, method)}
             onStart={mergeStack}
             onClose={() => setMergingStack(null)}
-          />
-        )}
-        {quickApprove && (
-          <QuickApproveDialog
-            pr={pr}
-            onClose={() => setQuickApprove(false)}
-            onConfirm={() => mutate(STAGES_A_WRITE_CHANGES['pr.review'], () => source.review(pr.id, 'APPROVE', ''), 'Could not approve', { success: `Approved #${pr.number}` })}
           />
         )}
         <ToastHost />

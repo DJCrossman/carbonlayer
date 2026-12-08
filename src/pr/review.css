@@ -1,5 +1,5 @@
 /* Review popover (anchored under the PR's one primary button: "Finish review", or the merge control on the viewer's own
-   PR) and the quick-approve dialog. */
+   PR). */
 
 .pr-review-anchor { position: relative; }
 .review-popover-float { position: fixed; z-index: 30; width: 0; height: 0; }

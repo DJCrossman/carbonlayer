@@ -1,6 +1,6 @@
 // Finishing a review: the popover under "Finish review" (also opened by r c / r n / r a, and from the ⋯ menu on the
 // viewer's own PR, under the merge control that takes the button's place there) that submits the body, the verdict and
-// every inline comment batched with "Add to review"; and the r y quick-approve dialog.
+// every inline comment batched with "Add to review". (r y approves at once, with no popover: quickApprove in PrPage.tsx.)
 import { useEffect, useState } from 'react';
 import type { ReviewThreadDraft } from '../app/data-source';
 import type { PrDetail } from '../lib/model';
@@ -111,38 +111,6 @@ export function ReviewComposer({
         <Button variant="primary" onClick={submit} disabled={!canSubmit}>
           {busy ? 'Submitting…' : 'Submit review'} <Kbd>⌘↵</Kbd>
         </Button>
-      </div>
-    </div>
-  );
-}
-
-export function QuickApproveDialog({ pr, onConfirm, onClose }: { pr: PrDetail; onConfirm: () => Promise<boolean>; onClose: () => void }) {
-  const [busy, setBusy] = useState(false);
-  return (
-    <div className="pr-overlay" onPointerDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div className="pr-dialog" role="alertdialog" aria-label={`Approve #${pr.number}?`}>
-        <div className="pr-dialog-title">
-          <Icon name="check-circle-fill" size={16} className="pr-fg-success" />
-          Approve #{pr.number}?
-        </div>
-        <p className="pr-muted">{pr.title}</p>
-        <div className="review-actions">
-          <Button onClick={onClose} disabled={busy}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            autoFocus
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true);
-              if (await onConfirm()) onClose();
-              setBusy(false);
-            }}
-          >
-            {busy ? 'Approving…' : 'Approve'}
-          </Button>
-        </div>
       </div>
     </div>
   );
