@@ -28,10 +28,12 @@ import './stack.css';
  * for a PR the inbox showed, so either page finds what the other asked for. An entry the pointer rests on loads its page
  * ahead, as an inbox row does. A fork off the line is drawn as Graphite draws it: indented, right above the entry it
  * branches from, its dot on a short rail that curves out of the main one, its own forks above it; the header counts the
- * line alone. Its header's Copy stack puts the line on the clipboard as Markdown, as Graphite's comment lists it: the top
- * of the stack first, an item for each PR linked to it, and trunk last. The forks are left out: a list of one line has no
- * place for them that would not read as part of it. Its ⋯ (`StackMenu`) hides the stack's merged or closed PRs, but the
- * viewed one, from the rows alone (`stackRowsFor`): the header's count and Copy stack still count the whole line.
+ * line alone, and tags a stack GitHub doesn't track (one Graphite's comment or the branches list) "Graphite stack",
+ * with where CarbonLayer found it on hover. Its header's Copy stack puts the line on the clipboard as Markdown, as
+ * Graphite's comment lists it: the top of the stack first, an item for each PR linked to it, and trunk last. The forks
+ * are left out: a list of one line has no place for them that would not read as part of it. Its ⋯ (`StackMenu`) hides
+ * the stack's merged or closed PRs, but the viewed one, from the rows alone (`stackRowsFor`): the header's count and
+ * Copy stack still count the whole line.
  */
 export function StackCard({
   stack,
@@ -87,6 +89,19 @@ export function StackCard({
           <span>
             Stack <span className="pr-muted">· {stack.currentIndex + 1} of {stack.entries.length}</span>
           </span>
+          {/* A stack GitHub doesn't track, as the inbox's amber chip marks one, and on hover where CarbonLayer found it. */}
+          {(stack.source === 'graphite-comment' || stack.source === 'branches') && (
+            <span
+              className="stack-untracked"
+              title={
+                stack.source === 'branches'
+                  ? "GitHub doesn't track this stack. CarbonLayer found it from the pull requests' branches."
+                  : "GitHub doesn't track this stack. CarbonLayer found it from Graphite's stack comment on this pull request."
+              }
+            >
+              Graphite stack
+            </span>
+          )}
         </button>
         <span className="files-toolbar-spacer" />
         <Button

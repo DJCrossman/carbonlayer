@@ -1,8 +1,8 @@
 import { assert, describe, expect, it } from 'vitest';
-import type { PrSummary } from '../model';
+import type { PrDetail, PrSummary } from '../model';
 import { authorHeaderAnswer, authorIn, graphiteStackComment, graphiteStackPlace, resolveStack, stackMergeabilityAnswer } from './stack';
 
-const noLookups = { mergeability: async () => null, authorsOpenPulls: async () => [], conversations: async () => null, header: async () => null };
+const noLookups = { mergeability: async () => null, authorsOpenPulls: async () => [], findOpenPullsByBranch: async () => [], conversations: async () => null, header: async () => null };
 
 describe('native stacks', () => {
   it('orders the stack from trunk up (GitHub lists the top first) and chains the branches', async () => {
@@ -139,6 +139,32 @@ describe('native stacks', () => {
       [3, 'UNKNOWN', true],
       [4, 'UNKNOWN', false],
     ]);
+  });
+
+  it('wins over the branches: no branch is searched', async () => {
+    const current = { ...summary(2, 'b'), baseRefName: 'a' };
+    const searched: unknown[] = [];
+    const stack = await resolveStack(
+      {
+        current,
+        page: emptyPage(),
+        nativeStack: {
+          baseBranch: 'main',
+          position: 2,
+          size: 2,
+          pulls: [2, 1].map((number) => ({ number, title: `PR ${number}`, state: 'OPEN', url: `/o/r/pull/${number}`, headBranch: number === 1 ? 'a' : 'b' })),
+        },
+      },
+      {
+        ...noLookups,
+        findOpenPullsByBranch: async (branch) => {
+          searched.push(branch);
+          return [summary(3, 'c')];
+        },
+      },
+    );
+    expect(stack).toMatchObject({ source: 'native', currentIndex: 1 });
+    expect(searched).toEqual([]);
   });
 
   it('reads only READY as ready to merge as a stack: a status it does not know, or none, is not ready, and nothing fails', async () => {
@@ -312,6 +338,26 @@ describe("Graphite's stack comment", () => {
     expect(asked.toSorted()).toEqual([8994, 9001, 9002, 9003, 9004, 9026]);
   });
 
+  it('wins over the branches: the line is the one the comment lists, and no branch is searched', async () => {
+    const current = { ...summary(26, 'layer-2'), baseRefName: 'layer-1' };
+    const searched: unknown[] = [];
+    const stack = await resolveStack(
+      { current, page, nativeStack: null, defaultBranch: 'main' },
+      {
+        ...noLookups,
+        authorsOpenPulls: async () => [current, summary(29, 'layer-3')],
+        // #31 sits on #26's head branch, which the comment does not name.
+        findOpenPullsByBranch: async (branch) => {
+          searched.push(branch);
+          return [summary(31, 'side')];
+        },
+      },
+    );
+    expect(stack).toMatchObject({ source: 'graphite-comment', currentIndex: 1, forks: [] });
+    expect(stack.entries.map((entry) => entry.number)).toEqual([22, 26, 29]);
+    expect(searched).toEqual([]);
+  });
+
   it('gives a PR the comment names by its number alone the title and state its own header gives, and keeps those the comment named', async () => {
     const current = summary(9029, 'layer-6');
     const stack = await resolveStack(
@@ -440,6 +486,168 @@ describe("Graphite's stack comment", () => {
   });
 });
 
+describe("the line the PR's branches make with the open PRs on and below them, without GitHub's stack or Graphite's comment", () => {
+  // As core#10516-#10518 stood, chained branch to branch with neither: #10516 on main, #10517 on #10516's head branch,
+  // #10518 on #10517's; #10519 sits on #10517 beside #10518, and #10520 on #10518; #10600 on main, #10700 on release.
+  const pulls = new Map([
+    [10516, { baseBranch: 'main', headBranch: 's1' }],
+    [10517, { baseBranch: 's1', headBranch: 's2' }],
+    [10518, { baseBranch: 's2', headBranch: 's3' }],
+    [10519, { baseBranch: 's2', headBranch: 's3b' }],
+    [10520, { baseBranch: 's3', headBranch: 's4' }],
+    [10600, { baseBranch: 'main', headBranch: 'other' }],
+    [10700, { baseBranch: 'release', headBranch: 'hotfix' }],
+  ]);
+  const viewed = (number: number) => ({ ...summary(number, pulls.get(number)?.headBranch ?? ''), baseRefName: pulls.get(number)?.baseBranch ?? 'main' });
+  /**
+   * GitHub's search and page headers over `among` (by number), recording each search (`base:x`, `head:x`) and header
+   * asked; the search lists each PR as the dashboard does, without its branches.
+   */
+  const github = (among: number[]) => {
+    const asked: { searches: string[]; headers: number[] } = { searches: [], headers: [] };
+    const lookups = {
+      ...noLookups,
+      findOpenPullsByBranch: async (branch: { base: string } | { head: string }) => {
+        asked.searches.push('base' in branch ? `base:${branch.base}` : `head:${branch.head}`);
+        return among.filter((number) => ('base' in branch ? pulls.get(number)?.baseBranch === branch.base : pulls.get(number)?.headBranch === branch.head)).map((number) => summary(number, ''));
+      },
+      header: async (number: number) => {
+        asked.headers.push(number);
+        return authorHeaderAnswer.parse({ pullRequest: { author: { login: 'ana' }, ...pulls.get(number), headRepositoryOwnerLogin: 'o', headRepositoryName: 'r' } });
+      },
+    };
+    return { asked, lookups };
+  };
+  const all = [...pulls.keys()];
+
+  it('asks a PR on the default branch, with nothing on it, one search and nothing else', async () => {
+    const current = viewed(10600);
+    const { asked, lookups } = github(all);
+    const stack = await resolveStack({ current, page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, lookups);
+    expect(stack).toEqual({ entries: [{ ...current, parentNumber: null }], forks: [], currentIndex: 0, trunk: 'main', source: 'none' });
+    expect(asked).toEqual({ searches: ['base:other'], headers: [] });
+  });
+
+  it('asks a PR on another branch no open PR is from two searches, the PR below it first', async () => {
+    const { asked, lookups } = github(all);
+    const stack = await resolveStack({ current: viewed(10700), page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, lookups);
+    expect(stack.source).toBe('none');
+    expect(asked).toEqual({ searches: ['head:release', 'base:hotfix'], headers: [] });
+  });
+
+  it("resolves a three-PR chain from its middle PR: the line, its place and the trunk, each PR found confirmed by its header", async () => {
+    const current = viewed(10517);
+    const { asked, lookups } = github([10516, 10517, 10518, 10600]);
+    const stack = await resolveStack({ current, page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, lookups);
+    expect(stack.entries.map((entry) => [entry.number, entry.parentNumber])).toEqual([
+      [10516, null],
+      [10517, 10516],
+      [10518, 10517],
+    ]);
+    expect(stack).toMatchObject({ currentIndex: 1, trunk: 'main', source: 'branches', forks: [] });
+    // The viewed PR as its page has it, the others as the search lists them.
+    expect(stack.entries[1]).toEqual({ ...current, parentNumber: 10516 });
+    expect(stack.entries[2]).toEqual({ ...summary(10518, ''), parentNumber: 10517, conversations: null });
+    // Down to main, where the line stops, then up to #10518, on which nothing sits.
+    expect(asked).toEqual({ searches: ['head:s1', 'base:s2', 'base:s3'], headers: [10516, 10518] });
+  });
+
+  it('resolves the same chain from its bottom PR, on the default branch', async () => {
+    const { asked, lookups } = github([10516, 10517, 10518, 10600]);
+    const stack = await resolveStack({ current: viewed(10516), page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, lookups);
+    expect(stack.entries.map((entry) => [entry.number, entry.parentNumber])).toEqual([
+      [10516, null],
+      [10517, 10516],
+      [10518, 10517],
+    ]);
+    expect(stack).toMatchObject({ currentIndex: 0, trunk: 'main', source: 'branches', forks: [] });
+    expect(asked.searches).toEqual(['base:s1', 'base:s2', 'base:s3']);
+  });
+
+  it('takes the tallest chain where two PRs sit on one, the other a fork off it', async () => {
+    const { lookups } = github([10516, 10517, 10518, 10519, 10520]);
+    const stack = await resolveStack({ current: viewed(10516), page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, lookups);
+    expect(stack.entries.map((entry) => entry.number)).toEqual([10516, 10517, 10518, 10520]);
+    expect(stack.forks.map((fork) => [fork.number, fork.parentNumber])).toEqual([[10519, 10517]]);
+    expect(stack).toMatchObject({ currentIndex: 0, source: 'branches' });
+  });
+
+  it("drops a PR the search finds whose own header does not say it is on or from that branch, so a search that ignored the qualifier finds no stack", async () => {
+    const { asked, lookups } = github(all);
+    const everyPr = async () => all.map((number) => summary(number, ''));
+    const alone = await resolveStack({ current: viewed(10600), page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, { ...lookups, findOpenPullsByBranch: everyPr });
+    expect(alone.source).toBe('none');
+    // The first five it lists at most.
+    expect(asked.headers).toEqual([10516, 10517, 10518, 10519, 10520]);
+    const chain = await resolveStack({ current: viewed(10517), page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, { ...lookups, findOpenPullsByBranch: everyPr });
+    expect(chain.entries.map((entry) => entry.number)).toEqual([10516, 10517, 10518, 10520]);
+    expect(chain.forks.map((fork) => [fork.number, fork.parentNumber])).toEqual([[10519, 10517]]);
+  });
+
+  it("finds another author's PR in the line, as the search lists it", async () => {
+    const { lookups } = github([10516, 10517, 10518]);
+    const stack = await resolveStack(
+      { current: viewed(10517), page: emptyPage(), nativeStack: null, defaultBranch: 'main' },
+      {
+        ...lookups,
+        findOpenPullsByBranch: async (branch) =>
+          (await lookups.findOpenPullsByBranch(branch)).map((pull) => (pull.number === 10518 ? { ...pull, author: { login: 'riley', avatarUrl: '', url: 'https://github.com/riley' } } : pull)),
+      },
+    );
+    expect(stack.entries.map((entry) => [entry.number, entry.author?.login])).toEqual([
+      [10516, 'ana'],
+      [10517, 'ana'],
+      [10518, 'riley'],
+    ]);
+  });
+
+  it('searches 25 times at most, the card\'s window, however tall the stack', async () => {
+    // #1 on main, then #2 to #40 each on the one below it.
+    const tall = new Map(Array.from({ length: 40 }, (_, index) => [index + 1, { baseBranch: index === 0 ? 'main' : `t${index}`, headBranch: `t${index + 1}` }]));
+    const searches: string[] = [];
+    const stack = await resolveStack(
+      { current: { ...summary(1, 't1'), baseRefName: 'main' }, page: emptyPage(), nativeStack: null, defaultBranch: 'main' },
+      {
+        ...noLookups,
+        findOpenPullsByBranch: async (branch) => {
+          searches.push('base' in branch ? branch.base : branch.head);
+          return [...tall].filter(([, branches]) => 'base' in branch && branches.baseBranch === branch.base).map(([number]) => summary(number, ''));
+        },
+        header: async (number) => authorHeaderAnswer.parse({ pullRequest: { ...tall.get(number), headRepositoryOwnerLogin: 'o', headRepositoryName: 'r' } }),
+      },
+    );
+    expect(searches).toHaveLength(25);
+    expect(stack.entries.map((entry) => entry.number)).toEqual(Array.from({ length: 25 }, (_, index) => index + 1));
+  });
+
+  it('stops where a chain comes back on itself', async () => {
+    const looped = new Map([
+      [1, { baseBranch: 'b', headBranch: 'a' }],
+      [2, { baseBranch: 'a', headBranch: 'b' }],
+    ]);
+    const stack = await resolveStack(
+      { current: { ...summary(1, 'a'), baseRefName: 'b' }, page: emptyPage(), nativeStack: null, defaultBranch: 'main' },
+      {
+        ...noLookups,
+        findOpenPullsByBranch: async (branch) =>
+          [...looped].filter(([, branches]) => ('base' in branch ? branches.baseBranch === branch.base : branches.headBranch === branch.head)).map(([number]) => summary(number, '')),
+        header: async (number) => authorHeaderAnswer.parse({ pullRequest: { ...looped.get(number), headRepositoryOwnerLogin: 'o', headRepositoryName: 'r' } }),
+      },
+    );
+    expect(stack.entries.map((entry) => entry.number)).toEqual([2, 1]);
+  });
+
+  it("searches nothing on the head branch of a PR from a fork: a PR on the repository's branch of that name is not on it", async () => {
+    const current = { ...viewed(10517), headRepository: { owner: 'ana', name: 'r-fork' } };
+    const { asked, lookups } = github([10516, 10517, 10518]);
+    const stack = await resolveStack({ current, page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, lookups);
+    // Still on #10516, whose head branch is its base; #10518 sits on the repository's s2, not the fork's.
+    expect(stack.entries.map((entry) => entry.number)).toEqual([10516, 10517]);
+    expect(stack).toMatchObject({ currentIndex: 1, source: 'branches', forks: [] });
+    expect(asked.searches).toEqual(['head:s1']);
+  });
+});
+
 describe("a PR's place in Graphite's stack", () => {
   // Bottom first, as Graphite's comment is read.
   const entries: Parameters<typeof graphiteStackPlace>[0]['entries'] = [
@@ -560,7 +768,7 @@ function emptyPage(): Document {
   return new DOMParser().parseFromString('<html><body></body></html>', 'text/html');
 }
 
-function summary(number: number, head: string): PrSummary {
+function summary(number: number, head: string): PrSummary & Pick<PrDetail, 'headRepository'> {
   return {
     id: `PR_${number}`,
     repo: { owner: 'o', name: 'r' },
@@ -574,6 +782,7 @@ function summary(number: number, head: string): PrSummary {
     updatedAt: '2026-10-01T00:00:00Z',
     mergedAt: null,
     headRefName: head,
+    headRepository: { owner: 'o', name: 'r' },
     baseRefName: 'main',
     reviewDecision: 'NONE',
     reviewers: [],

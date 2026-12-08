@@ -1,24 +1,37 @@
 // Where the PR sits in its stack: GitHub's native stack (from the PR page's layout data) first, else the
-// stack Graphite lists in its PR comment, else the PR alone.
+// stack Graphite lists in its PR comment, else the line its branches make with the open PRs on and below them, else the PR
+// alone.
 
 import { z } from 'zod/mini';
-import type { GraphiteStackPlace, PrSummary, RepoRef, Stack, StackBranches, StackEntry, UserRef } from '../model';
+import type { GraphiteStackPlace, PrDetail, PrSummary, RepoRef, Stack, StackBranches, StackEntry, UserRef } from '../model';
 import { branchesIn } from './inbox';
 import { githubUser, politely } from './session';
 
 export async function resolveStack(
-  subject: { current: PrSummary; nativeStack: NativeStack | null; page: Document },
+  subject: {
+    current: PrSummary & Pick<PrDetail, 'headRepository'>;
+    nativeStack: NativeStack | null;
+    page: Document;
+    /** The repository's default branch, where the page names it: the line its branches make stops there. */
+    defaultBranch?: string;
+  },
   lookups: {
     /** An entry's own page_data/stack_mergeability: GitHub's verdict on merging it with those below it; null when GitHub did not answer. */
     mergeability(number: number): Promise<StackMergeabilityAnswer | null>;
     /** The author's open PRs in this repository, for the Graphite comment's entries; empty when GitHub did not answer. */
     authorsOpenPulls(): Promise<PrSummary[]>;
+    /**
+     * The open PRs in this repository based on a branch (`base`) or from one (`head`), anyone's, as GitHub's search lists
+     * them, for the line the viewed PR's branches make; empty when GitHub did not answer.
+     */
+    findOpenPullsByBranch(branch: { base: string } | { head: string }): Promise<PrSummary[]>;
     /** Another entry's conversations, from its own page_data/threads; null when GitHub did not answer. */
     conversations(number: number): Promise<PrSummary['conversations']>;
     /**
      * Another entry's own page_data/header, for who opened it and, for an entry the stack's listing names by its number
      * alone, its title and state; and another of the author's open PRs', for its branches, by which a lower PR's line is
-     * continued above what Graphite's comment names. Null when GitHub did not answer.
+     * continued above what Graphite's comment names; and a PR a branch search found, by whose branches it is confirmed.
+     * Null when GitHub did not answer.
      */
     header(number: number): Promise<AuthorHeaderAnswer | null>;
   },
@@ -59,26 +72,13 @@ export async function resolveStack(
   if (comment && (comment.entries.length > 1 || comment.forks.length > 0) && comment.entries.some((entry) => entry.number === current.number)) {
     const open = new Map((await lookups.authorsOpenPulls()).map((pull) => [pull.number, pull]));
     const whole = await lineContinuedAbove(comment, open, current.repo, lookups.header);
-    // At most 25 entries, centred on the PR being viewed, and the forks off them.
-    const index = whole.entries.findIndex((entry) => entry.number === current.number);
-    const start = Math.max(0, Math.min(index - 12, whole.entries.length - 25));
-    const line = whole.entries.slice(start, start + 25);
-    const forks = whole.forks.filter((fork) => line.some((entry) => entry.number === fork.parentNumber));
-    const named = [...line, ...forks].map((entry): StackEntry => {
-      const known = entry.number === current.number ? current : open.get(entry.number);
-      return known
-        ? { ...known, parentNumber: entry.parentNumber }
-        : stackNeighbour(current, { ...entry, headRefName: '', baseRefName: '', mergeStatus: entry.isDraft ? 'DRAFT' : 'UNKNOWN', nativeStack: null });
-    });
-    const found = await withConversationsAndAuthors(named, current, lookups);
-    return {
-      entries: found.slice(0, line.length),
-      forks: found.slice(line.length),
-      currentIndex: line.findIndex((entry) => entry.number === current.number),
-      trunk: comment.trunk ?? current.baseRefName,
-      source: 'graphite-comment',
-    };
+    return { ...(await entriesAround(current, whole, open, lookups)), trunk: comment.trunk ?? current.baseRefName, source: 'graphite-comment' };
   }
+
+  // Neither GitHub nor Graphite's comment names a stack (offstreetparking/core#10516-#10525, chained branch to branch,
+  // had neither): the line the viewed PR's branches make with the open PRs on and below them, as the inbox chains its rows.
+  const line = await lineOfBranches(current, subject.defaultBranch, lookups);
+  if (line.entries.length > 1) return { ...(await entriesAround(current, line, line.pulls, lookups)), trunk: line.trunk, source: 'branches' };
 
   return { entries: [{ ...current, parentNumber: null }], forks: [], currentIndex: 0, trunk: current.baseRefName, source: 'none' };
 }
@@ -172,15 +172,11 @@ async function lineContinuedAbove(
   if (!top || !comment.forks.some((fork) => fork.parentNumber === top.number)) return comment;
   // The line's own entries and the forks the comment names off its lower entries already have their places.
   const placed = [...comment.entries, ...comment.forks.filter((fork) => fork.parentNumber !== top.number)];
-  const asked = await politely(
+  const candidates = await withBranches(
     [...open.values()].filter((pull) => !placed.some((entry) => entry.number === pull.number)),
-    3,
-    async (pull) => {
-      const answer = await header(pull.number);
-      return { pull, branches: answer && branchesIn(answer, repo) };
-    },
+    repo,
+    header,
   );
-  const candidates = asked.flatMap(({ pull, branches }) => (branches ? [{ pull, branches }] : []));
   // The comment says which PRs sit on the top; the branches say which sit on each of those.
   const childrenOf = (number: number): Candidate[] => {
     const head = candidates.find((candidate) => candidate.pull.number === number)?.branches.headRefName;
@@ -188,7 +184,7 @@ async function lineContinuedAbove(
       ? candidates.filter((candidate) => comment.forks.some((fork) => fork.number === candidate.pull.number && fork.parentNumber === top.number))
       : candidates.filter((candidate) => head && candidate.branches.baseRefName === head);
   };
-  const chain = tallestChainAbove(top.number, childrenOf, []);
+  const chain = await tallestChainAbove(top.number, async (number) => childrenOf(number), []);
   const onLine = [top.number, ...chain.map((candidate) => candidate.pull.number)];
   return {
     entries: [...comment.entries, ...chain.map((candidate, index) => ({ ...candidate.pull, parentNumber: onLine[index] ?? null }))],
@@ -206,13 +202,13 @@ async function lineContinuedAbove(
 /**
  * The tallest chain of PRs stacked above the PR numbered `number`, bottom first: the child with the most PRs above it,
  * the lowest number on a tie, then its own tallest chain. `below` is the chain up to it, which a child never repeats, so
- * branches that name each other end the chain.
+ * branches that name each other end the chain. Children are asked for one PR at a time, as the line's search finds them.
  */
-function tallestChainAbove(number: number, childrenOf: (number: number) => Candidate[], below: number[]): Candidate[] {
+async function tallestChainAbove(number: number, childrenOf: (number: number) => Promise<Candidate[]>, below: number[]): Promise<Candidate[]> {
   let tallest: Candidate[] = [];
-  for (const child of childrenOf(number).toSorted((a, b) => a.pull.number - b.pull.number)) {
+  for (const child of (await childrenOf(number)).toSorted((a, b) => a.pull.number - b.pull.number)) {
     if (child.pull.number === number || below.includes(child.pull.number)) continue;
-    const chain = [child, ...tallestChainAbove(child.pull.number, childrenOf, [...below, number])];
+    const chain = [child, ...(await tallestChainAbove(child.pull.number, childrenOf, [...below, number]))];
     if (chain.length > tallest.length) tallest = chain;
   }
   return tallest;
@@ -322,7 +318,10 @@ export const nativeStackSchema = z.object({
 
 export type NativeStack = z.infer<typeof nativeStackSchema>;
 
-/** One of the author's open PRs the comment does not place, with the branches its page header names. */
+/**
+ * One of the author's open PRs the comment does not place, or, without a comment, a PR the search found on or from a
+ * branch of the line, with the branches its page header names; the viewed PR, on that line, with its own.
+ */
 interface Candidate {
   pull: PrSummary;
   branches: StackBranches;
@@ -353,4 +352,115 @@ function pullNamedBy(link: Element | undefined, number: number, icon: Element | 
     state: state.includes('octicon-git-merge') ? 'MERGED' : state.includes('octicon-git-pull-request-closed') ? 'CLOSED' : 'OPEN',
     isDraft: state.includes('octicon-git-pull-request-draft'),
   };
+}
+
+/**
+ * The stack as the card shows it around the viewed PR: at most 25 entries of its line, centred on it, and the forks off
+ * them, each as the search (`open`) lists it, else as the stack's listing names it, with its conversations and, where
+ * neither said, who opened it.
+ */
+async function entriesAround(
+  current: PrSummary,
+  whole: { entries: GraphiteEntry[]; forks: GraphiteEntry[] },
+  open: Map<number, PrSummary>,
+  lookups: { conversations(number: number): Promise<PrSummary['conversations']>; header(number: number): Promise<AuthorHeaderAnswer | null> },
+): Promise<Pick<Stack, 'entries' | 'forks' | 'currentIndex'>> {
+  const index = whole.entries.findIndex((entry) => entry.number === current.number);
+  const start = Math.max(0, Math.min(index - 12, whole.entries.length - 25));
+  const line = whole.entries.slice(start, start + 25);
+  const forks = whole.forks.filter((fork) => line.some((entry) => entry.number === fork.parentNumber));
+  const named = [...line, ...forks].map((entry): StackEntry => {
+    const known = entry.number === current.number ? current : open.get(entry.number);
+    return known
+      ? { ...known, parentNumber: entry.parentNumber }
+      : stackNeighbour(current, { ...entry, headRefName: '', baseRefName: '', mergeStatus: entry.isDraft ? 'DRAFT' : 'UNKNOWN', nativeStack: null });
+  });
+  const found = await withConversationsAndAuthors(named, current, lookups);
+  return { entries: found.slice(0, line.length), forks: found.slice(line.length), currentIndex: line.findIndex((entry) => entry.number === current.number) };
+}
+
+/**
+ * The line the viewed PR's branches make with the open PRs on and below them, anyone's, where neither GitHub nor
+ * Graphite's comment names a stack, as the inbox's "Group by stack" chains its rows: a PR whose base branch is another's
+ * head branch in this repository sits on it. Down, parent by parent: the open PR from the entry's base branch, found by
+ * a `head:` search, until the base is the repository's default branch (asked anyway where the page did not name it) or no
+ * open PR is from it; that base is the trunk. Up, the child with the tallest chain above it, as `tallestChainAbove` picks
+ * it, the children of each PR it explores found by a `base:` search; every other child of the viewed PR or one above it
+ * is a fork off it (the children of the PRs below it are not looked for). A PR from a fork, the viewed one too, has no
+ * head branch here, so nothing is searched on it. That `/pulls/search` honours `base:` and `head:` signed in is
+ * UNVERIFIED (GitHub's REST search did on offstreetparking/core, 2026-12-08), so each PR a search finds is confirmed by
+ * its own page header's branches, the first five of a search at most, three at a time, and dropped unless they say it is
+ * from or on that branch: a search that ignored the qualifier finds nothing. At most 25 searches in all, the card's
+ * 25-entry window. `pulls` is every PR found, as the search lists it.
+ */
+async function lineOfBranches(
+  current: PrSummary & Pick<PrDetail, 'headRepository'>,
+  defaultBranch: string | undefined,
+  lookups: {
+    findOpenPullsByBranch(branch: { base: string } | { head: string }): Promise<PrSummary[]>;
+    header(number: number): Promise<AuthorHeaderAnswer | null>;
+  },
+): Promise<{ entries: GraphiteEntry[]; forks: GraphiteEntry[]; trunk: string; pulls: Map<number, PrSummary> }> {
+  const inRepository =
+    current.headRepository?.owner.toLowerCase() === current.repo.owner.toLowerCase() && current.headRepository?.name.toLowerCase() === current.repo.name.toLowerCase();
+  const viewed: Candidate = { pull: current, branches: { baseRefName: current.baseRefName, headRefName: inRepository ? current.headRefName : null } };
+  // Every PR found so far, by number, so none is found twice: a chain that comes back on itself stops.
+  const found = new Map([[current.number, viewed]]);
+  let searches = 0;
+  const confirmedBy = async (branch: { base: string } | { head: string }, confirms: (branches: StackBranches) => boolean): Promise<Candidate[]> => {
+    searches++;
+    const hits = (await lookups.findOpenPullsByBranch(branch)).filter((pull) => !found.has(pull.number)).slice(0, 5);
+    const confirmed = (await withBranches(hits, current.repo, lookups.header)).filter((candidate) => confirms(candidate.branches));
+    for (const candidate of confirmed) found.set(candidate.pull.number, candidate);
+    return confirmed;
+  };
+
+  // Down, parent by parent, to the default branch or a branch no open PR is from.
+  const below: Candidate[] = [];
+  let base = current.baseRefName;
+  while (base !== defaultBranch && searches < 25) {
+    const branch = base;
+    const [parent] = await confirmedBy({ head: branch }, (branches) => branches.headRefName === branch);
+    if (!parent) break;
+    below.unshift(parent);
+    base = parent.branches.baseRefName;
+  }
+
+  // Each PR's children, searched for once: none on a fork's head branch, and none looked for past 25 searches.
+  const children = new Map<number, Promise<Candidate[]>>();
+  const childrenOn = async (head: string | null): Promise<Candidate[]> => {
+    if (!head || searches >= 25) return [];
+    return confirmedBy({ base: head }, (branches) => branches.baseRefName === head);
+  };
+  const childrenOf = (number: number): Promise<Candidate[]> => {
+    const asked = children.get(number) ?? childrenOn(found.get(number)?.branches.headRefName ?? null);
+    children.set(number, asked);
+    return asked;
+  };
+  const above = await tallestChainAbove(current.number, childrenOf, below.map((candidate) => candidate.pull.number));
+  const line = [...below, viewed, ...above];
+  const onLine = line.map((candidate) => candidate.pull.number);
+  const forks = await Promise.all(
+    [viewed, ...above].map(async (candidate) =>
+      (await childrenOf(candidate.pull.number)).filter((child) => !onLine.includes(child.pull.number)).map((child) => ({ ...child.pull, parentNumber: candidate.pull.number })),
+    ),
+  );
+  return {
+    entries: line.map((candidate, index) => ({ ...candidate.pull, parentNumber: onLine[index - 1] ?? null })),
+    forks: forks.flat(),
+    trunk: line[0]?.branches.baseRefName ?? current.baseRefName,
+    pulls: new Map([...found.values()].map((candidate) => [candidate.pull.number, candidate.pull])),
+  };
+}
+
+/**
+ * Each of `pulls` with the branches its page header names, as `branchesIn` reads them, three at a time; one whose header
+ * GitHub does not answer, or names no base branch, is left out.
+ */
+async function withBranches(pulls: PrSummary[], repo: RepoRef, header: (number: number) => Promise<AuthorHeaderAnswer | null>): Promise<Candidate[]> {
+  const asked = await politely(pulls, 3, async (pull) => {
+    const answer = await header(pull.number);
+    return { pull, branches: answer && branchesIn(answer, repo) };
+  });
+  return asked.flatMap(({ pull, branches }) => (branches ? [{ pull, branches }] : []));
 }

@@ -25,7 +25,8 @@ describe('the PR page in stages', () => {
     ['threads', ['threads', 'base_comparison_info', 'page', 'tab_counts']],
     ['mergeBox', ['page', 'merge_box', 'review_requests']],
     ['checks', ['page', 'tab_counts', 'diffstat', 'status_checks', 'actions']],
-    ['stack', ['page', 'tab_counts', 'diffstat']],
+    // Without GitHub's stack or Graphite's comment, the open PRs on its head branch (none); it is on the default branch.
+    ['stack', ['page', 'tab_counts', 'diffstat', 'pulls/search base:fix']],
     ['meta', ['labels', 'assignees']],
   ] as const)('%s asks GitHub for %j', async (stage, asked) => {
     await loadStage(stage);
@@ -35,7 +36,7 @@ describe('the PR page in stages', () => {
   it('fetches the page once for all the stages that read it, and each other route once', async () => {
     await Promise.all(STAGES.map((stage) => loadStage(stage)));
     expect(requests.toSorted()).toEqual(
-      ['page', 'tab_counts', 'diffstat', 'threads', 'base_comparison_info', 'merge_box', 'review_requests', 'status_checks', 'actions', 'labels', 'assignees'].sort(),
+      ['page', 'tab_counts', 'diffstat', 'threads', 'base_comparison_info', 'merge_box', 'review_requests', 'status_checks', 'actions', 'labels', 'assignees', 'pulls/search base:fix'].sort(),
     );
   });
 
@@ -75,7 +76,7 @@ describe('the PR page in stages', () => {
     requests.length = 0;
     await Promise.all(STAGES.map((stage) => loadStage(stage)));
     // The Actions list is kept per head commit for 5 minutes.
-    expect(requests.toSorted()).toEqual(['page', 'tab_counts', 'diffstat', 'threads', 'base_comparison_info', 'merge_box', 'review_requests', 'status_checks', 'labels', 'assignees'].sort());
+    expect(requests.toSorted()).toEqual(['page', 'tab_counts', 'diffstat', 'threads', 'base_comparison_info', 'merge_box', 'review_requests', 'status_checks', 'labels', 'assignees', 'pulls/search base:fix'].sort());
   });
 
   it('asks GitHub again after a write rather than sharing a request made before it', async () => {
@@ -245,6 +246,44 @@ describe('the PR page in stages', () => {
     expect((await loadStage('header')).headRepository).toBeNull();
   });
 
+  it("says a PR based on a branch other than the repository's default likely sits in a stack of branches, and one on the default none", async () => {
+    const answer = (baseBranch: string) => async (url: string) => {
+      if (url.endsWith('/tab_counts') || url.endsWith('/diffstat') || url.endsWith('/page_data/description')) return Response.json({});
+      const layout = { pullRequest: { id: 1, relayId: 'PR_1', number: 1, title: 'T', state: 'OPEN', baseBranch, headBranch: 'fix', headSha: 'h', createdTime: '2026-10-01T00:00:00Z' }, repository: { id: 9, defaultBranch: 'main' }, user: {} };
+      return new Response(
+        `<html><head><meta name="user-login" content="ana"></head><body><script type="application/json" data-target="react-app.embeddedData">${JSON.stringify({ payload: { pullRequestsLayoutRoute: layout } })}</script></body></html>`,
+        { headers: { 'content-type': 'text/html' } },
+      );
+    };
+    vi.stubGlobal('fetch', vi.fn(answer('bo/below')));
+    expect((await loadStage('header')).stackSource).toBe('branches');
+    vi.stubGlobal('fetch', vi.fn(answer('main')));
+    expect((await loadStage('header')).stackSource).toBe('none');
+  });
+
+  it('finds the stack the branches make: a search on its head branch, the PR found confirmed by its header, a search on that one\'s, then its threads', async () => {
+    requests = serveGitHub({}, 'ana', {
+      'pulls/search base:fix': {
+        payload: {
+          pullsDashboardSurfaceContentRoute: {
+            results: [{ id: 'PR_2', number: 2, title: 'PR 2', repoNameWithOwner: 'o/r', author: { displayLogin: 'cy' }, createdAt: '2026-10-01T00:00:00Z', updatedAt: '2026-10-02T00:00:00Z' }],
+            totalCount: 1,
+          },
+        },
+      },
+      // #2 sits on #1's head branch.
+      'pull/2/page_data/header': { pullRequest: { baseBranch: 'fix', headBranch: 'fix-more', headRepositoryOwnerLogin: 'o', headRepositoryName: 'r' } },
+      'pull/2/page_data/threads': { threads: [] },
+    });
+    const { stack } = await loadStage('stack');
+    expect(stack).toMatchObject({ source: 'branches', currentIndex: 0, trunk: 'main', forks: [] });
+    expect(stack.entries.map((entry) => [entry.number, entry.parentNumber, entry.author?.login])).toEqual([
+      [1, null, 'bo'],
+      [2, 1, 'cy'],
+    ]);
+    expect(requests.toSorted()).toEqual(['diffstat', 'page', 'pull/2/page_data/header', 'pull/2/page_data/threads', 'pulls/search base:fix', 'pulls/search base:fix-more', 'tab_counts']);
+  });
+
   it('asks a signed-out viewer to sign in from the header', async () => {
     requests = serveGitHub({}, '');
     await expect(loadStage('header')).rejects.toThrow(SIGNED_OUT);
@@ -271,7 +310,9 @@ async function loadStage<S extends PrStage>(stage: S): Promise<PrStages[S]> {
 /**
  * github.com for PR o/r#1, recording each request as its page_data route (`page` for the page itself, `POST <route>`
  * for a write, `actions` for the branch's Actions list, `actions/runs/<id>` for a run's page, `reactions` for a reaction,
- * `issues/1/<route>` for the PR's issue: its sidebar's menus and forms). `failing` answers a route
+ * `issues/1/<route>` for the PR's issue: its sidebar's menus and forms, `pulls/search <qualifier>` for a search of the
+ * dashboard's by its last qualifier, which lists nothing unless `answers` says, `pull/2/page_data/<route>` for another
+ * PR's). The PR is on the repository's default branch. `failing` answers a route
  * with that status instead, `answers` with that answer. Each call has a head commit of its own: what the Actions list
  * says about a commit is kept 5 minutes.
  */
@@ -279,8 +320,22 @@ function serveGitHub(failing: Record<string, number> = {}, viewer = 'ana', answe
   const asked: string[] = [];
   const headSha = String(++heads).padStart(40, '0');
   const layout = {
-    pullRequest: { id: 1, relayId: 'PR_1', number: 1, title: 'Fix the widget', state: 'OPEN', author: { login: 'bo' }, baseBranch: 'main', headBranch: 'fix', headSha, createdTime: '2026-10-01T00:00:00Z' },
+    pullRequest: {
+      id: 1,
+      relayId: 'PR_1',
+      number: 1,
+      title: 'Fix the widget',
+      state: 'OPEN',
+      author: { login: 'bo' },
+      baseBranch: 'main',
+      headBranch: 'fix',
+      headRepositoryOwnerLogin: 'o',
+      headRepositoryName: 'r',
+      headSha,
+      createdTime: '2026-10-01T00:00:00Z',
+    },
     stack: null,
+    repository: { id: 9, defaultBranch: 'main' },
   };
   const page = `<html><head><meta name="user-login" content="${viewer}"></head><body>
     <script type="application/json" data-target="react-app.embeddedData">${JSON.stringify({ payload: { pullRequestsLayoutRoute: layout } })}</script>
@@ -331,7 +386,10 @@ function serveGitHub(failing: Record<string, number> = {}, viewer = 'ana', answe
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
-      const route = /\/o\/r\/(actions(?:\/runs\/\d+)?|reactions|issues\/1\/[a-z_]+)/.exec(url)?.[1] ?? /\/o\/r\/pull\/1(?:\/page_data\/([a-z_]+))?/.exec(url)?.[1] ?? 'page';
+      const route =
+        (url.startsWith('/pulls/search?') ? `pulls/search ${new URLSearchParams(url.split('?')[1]).get('q')?.split(' ').at(-1)}` : undefined) ??
+        /\/o\/r\/(pull\/2\/page_data\/[a-z_]+)/.exec(url)?.[1] ??
+        /\/o\/r\/(actions(?:\/runs\/\d+)?|reactions|issues\/1\/[a-z_]+)/.exec(url)?.[1] ?? /\/o\/r\/pull\/1(?:\/page_data\/([a-z_]+))?/.exec(url)?.[1] ?? 'page';
       asked.push(init?.method ? `${init.method} ${route}` : route);
       const status = failing[route];
       if (status) return Response.json({ error: 'Not Found' }, { status });
@@ -340,6 +398,7 @@ function serveGitHub(failing: Record<string, number> = {}, viewer = 'ana', answe
       if (route.startsWith('actions')) {
         return new Response(route === 'actions' ? String(routes.actions) : `<title>Running Copilot Code Review · o/r@${headSha}</title>`, { headers: { 'content-type': 'text/html' } });
       }
+      if (route.startsWith('pulls/search')) return Response.json(routes[route] ?? { payload: { pullsDashboardSurfaceContentRoute: { results: [], totalCount: 0 } } });
       return route in routes ? Response.json(routes[route]) : Response.json({ error: 'Not Found' }, { status: 404 });
     }),
   );

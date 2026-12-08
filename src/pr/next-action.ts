@@ -215,7 +215,8 @@ export function stackRowPillFor(entry: PrSummary | StackEntry, requiredCheckName
 /**
  * The PRs that merging this one as a stack merges, bottom first and this one last: in a GitHub-native stack, every open
  * PR from the bottom up to this one, when there are open PRs below it and GitHub says each of them, and this one, is
- * ready to merge as a stack. Null otherwise; a stack Graphite's comment lists merges a PR at a time.
+ * ready to merge as a stack. Null otherwise; a stack Graphite's comment lists, or only its branches make, merges a PR at
+ * a time.
  */
 export function stackToMerge(stack: Stack): StackEntry[] | null {
   if (stack.source !== 'native') return null;

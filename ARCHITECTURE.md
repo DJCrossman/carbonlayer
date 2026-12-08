@@ -183,7 +183,8 @@ asked 20 paths a `diff_entries` request and four requests at a time in the order
 the head the cached header names show at once; asking waits for a header GitHub sent the page), `pr.fetchThreads` (`threads`
 placed by the comparison's markers), `pr.fetchMergeBox` (`merge_box`, `review_requests`), `pr.fetchChecks`
 (`status_checks`), `pr.fetchStack` (each open entry's own `stack_mergeability` from the bottom of GitHub's stack up to
-the PR, or Graphite's comment and the author's open PRs, then every
+the PR, or Graphite's comment and the author's open PRs, or, with neither, a `/pulls/search` by `base:` or `head:` for
+each PR of the line explored and a `page_data/header` for each PR it finds, to confirm it; then every
 other entry's own `threads`, for its conversation counter, and, where the stack's listing did not say who opened it,
 its `page_data/header`, three entries at a time) and `pr.fetchMeta` (`labels`, `assignees`). The content script asks
 GitHub for every stage every time, and shares a request between the stages that make it while it is on its way, so the
@@ -411,7 +412,8 @@ the next one current (`moveOnFrom`), so v goes on with it, and scrolling while t
 top leaves it so until the reader scrolls into another file.
 
 Stacks: GitHub-native `stack` from the PR page's embedded data first; otherwise Graphite's stack
-comment in the timeline, enriched through a `/pulls/search` query on the author's open PRs. The stack card
+comment in the timeline, enriched through a `/pulls/search` query on the author's open PRs; otherwise the line the
+PR's branches make with the open PRs on and below them (below). The stack card
 (`src/pr/StackCard.tsx`) shows each entry as Graphite does: its dot on the rail, its author's avatar, number and title,
 then its conversations, Graphite's one pill for where it stands, and its age. The pill is the first that applies, in the
 order the sidebar's next step goes by (`stackRowPillFor` in `src/pr/next-action.ts`): Merged, Closed, Draft, "Ready to
@@ -435,7 +437,24 @@ off its parent. On core#10166, with the author's 15 open PRs in the repository, 
 #10167), before the 25-entry window centred on the viewed PR is cut. A top PR's comment names nothing off its top and asks
 for nothing more. A named dependent outside the author's open PRs (closed, or another author's) stays the fork the comment
 names, a header GitHub does not answer leaves its PR out (with none answered the stack is the comment's alone), and PRs
-above by another author beyond what the comment names are not found, as the search lists only the author's. The card
+above by another author beyond what the comment names are not found, as the search lists only the author's.
+With neither GitHub's stack nor Graphite's comment (core#10516-#10525, chained branch to branch, had neither),
+`resolveStack` finds the line the PR's branches make with the open PRs on and below them, anyone's (`lineOfBranches`,
+`Stack.source` `'branches'`), as the inbox's "Group by stack" chains its rows: down, parent by parent, a `/pulls/search`
+for the open PR from the entry's base branch (`head:<base>`), until the base is the repository's default branch
+(`repository.defaultBranch` in the page's embedded data; asked anyway where it is unknown), which is the trunk; up, a
+search for the open PRs on each explored PR's head branch (`base:<head>`, none for a fork's head), the child with the
+tallest chain continuing the line and every other child of the viewed PR or one above it a fork (those of the PRs below
+it are not looked for). That `/pulls/search` honours `base:` and `head:` signed in is UNVERIFIED (GitHub's REST search
+did on offstreetparking/core, 2026-12-08), so each PR a search finds is confirmed by its own `page_data/header`
+(`branchesIn`), the first five of a search at most, three at a time, and dropped unless its branches say so: a search
+that ignored the qualifier finds no stack. At most 25 searches in all, the card's 25-entry window. A PR with no stack on
+the default branch costs one search; on another branch no open PR is from, two; a stack of k PRs about a search and a
+header for each, then each other entry's threads as for any stack. The header stage says such a stack is likely, so the
+card's skeleton shows while it loads, for a PR based on a branch other than the default (`stackSourceOf`); one on the
+default branch that others sit on shows the card once the stack arrives. The card's header tags a stack GitHub doesn't
+track, from Graphite's comment or the branches, "Graphite stack" in the inbox's amber, saying on hover which found it;
+GitHub's own stack has none. Either merges a PR at a time. The card
 draws a fork as Graphite does, indented right above the entry it branches from, its dot on a short rail in the rail's own colour that curves out of the main one; the header's count, the
 sidebar's "Waiting on downstack" and Copy stack are the line's alone, the forks left out. The header's â‹¯ is Graphite's
 (`StackMenu` in `src/pr/StackMenu.tsx`): View settings opens the options page, and Show merged PRs and Show closed PRs
@@ -543,7 +562,8 @@ repository." under it in place of GitHub's sentence (led by "Rebasing the stackâ
 it merges), the rows of the open PRs it merges read "will merge when ready", and the next step shows as ever; the page
 of every PR it merges shows the same, read from `storage.local`. The switch turned off cancels it (nothing on GitHub to
 undo), another method merges the same PRs with it, and once it stopped the switch is off and the status card says why,
-with Dismiss. A PR alone, and a stack only Graphite's comment lists, keep GitHub's `enable_auto_merge`.
+with Dismiss. A PR alone, and a stack only Graphite's comment lists or only its branches make, keep GitHub's
+`enable_auto_merge`.
 
 A native stack's branches: GitHub's merge box shows one section about them, the first that applies (module `MDN` in its
 bundle), which the merge box stage reads (`stackSection` in `mergeState`, `src/lib/github-web/merge-box.ts`, from the

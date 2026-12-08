@@ -151,8 +151,9 @@ describe('nextActionFor', () => {
       expect(nextActionFor(inStack('native', [41]))).toMatchObject({ kind: 'downstack', title: 'Waiting on downstack · #41' });
     });
 
-    it('waits on downstack in a stack only Graphite lists, which GitHub does not merge as one', () => {
+    it('waits on downstack in a stack only Graphite lists, or only its branches make, which GitHub does not merge as one', () => {
       expect(nextActionFor(inStack('graphite-comment', [41, 42]))).toMatchObject({ kind: 'downstack', title: 'Waiting on downstack · #41' });
+      expect(nextActionFor(inStack('branches', [41, 42]))).toMatchObject({ kind: 'downstack', title: 'Waiting on downstack · #41' });
     });
 
     it("still puts this PR's own steps first", () => {

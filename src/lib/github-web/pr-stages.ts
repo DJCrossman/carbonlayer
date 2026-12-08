@@ -94,7 +94,7 @@ const stages: { [S in PrStage]: (github: GitHubAnswers, pull: Pull) => Promise<P
       viewerCanUpdate: canEditTitle,
       viewerDidAuthor: viewerLogin === author.login,
       viewerLogin,
-      stackSource: nativeStack ? 'native' : graphiteStackComment(page) ? 'graphite-comment' : 'none',
+      stackSource: stackSourceOf(page, layout),
     };
     rememberPullRequest({
       ...header,
@@ -173,10 +173,10 @@ const stages: { [S in PrStage]: (github: GitHubAnswers, pull: Pull) => Promise<P
 
   stack: async (github, pull) => {
     const [header, page] = await Promise.all([stages.header(github, pull), github.page()]);
-    const { stack } = layoutOf(page, pull);
+    const { stack, repository } = layoutOf(page, pull);
     // The page puts everything it knows about this PR in its own entry; the header is what the stack itself needs.
     const { bodyHtml, descriptionReactions, descriptionUrl, descriptionMarkdown, editableDescription, headOid, viewerCanUpdate, viewerDidAuthor, viewerLogin, stackSource, ...summary } = header;
-    const current: PrSummary = {
+    const current: PrSummary & Pick<PrStages['header'], 'headRepository'> = {
       ...summary,
       reviewDecision: 'NONE',
       reviewers: [],
@@ -191,10 +191,11 @@ const stages: { [S in PrStage]: (github: GitHubAnswers, pull: Pull) => Promise<P
     };
     return {
       stack: await resolveStack(
-        { current, nativeStack: stack?.pulls?.length ? stack : null, page },
+        { current, nativeStack: stack?.pulls?.length ? stack : null, page, defaultBranch: repository?.defaultBranch ?? undefined },
         {
           mergeability: (number) => answersFor({ repo: pull.repo, number, path: `/${pull.repo.owner}/${pull.repo.name}/pull/${number}` }).stackMergeability(),
           authorsOpenPulls: () => github.authorsOpenPulls(header.author.login),
+          findOpenPullsByBranch: (branch) => github.openPullsByBranch(branch),
           conversations: (number) =>
             answersFor({ repo: pull.repo, number, path: `/${pull.repo.owner}/${pull.repo.name}/pull/${number}` })
               .threads()
@@ -287,6 +288,20 @@ function answersFor(pull: Pull) {
           return [];
         }
       }),
+    // The open PRs based on a branch or from one, anyone's, for the line the PR's branches make: the dashboard's rows
+    // alone, without their deferred fields. The stack confirms each by its own page header (`lineOfBranches`).
+    openPullsByBranch: (branch: { base: string } | { head: string }) => {
+      const qualifier = 'base' in branch ? `base:${branch.base}` : `head:${branch.head}`;
+      return ask(answers.openPullsByBranch, qualifier, async () => {
+        try {
+          const { pulls } = await searchPulls(`repo:${pull.repo.owner}/${pull.repo.name} is:pr is:open ${qualifier}`);
+          return pulls.map((found) => summarisePull(found, null));
+        } catch (error) {
+          console.debug('[gg]', `the open PRs with ${qualifier} failed; the line the branches make stops there:`, error instanceof Error ? error.message : error);
+          return [];
+        }
+      });
+    },
   } satisfies Record<GitHubRequest, unknown>;
   return github;
 }
@@ -296,6 +311,20 @@ function layoutOf(page: Document, pull: Pull): LayoutRoute {
   const layout = embeddedPayload(page, 'pullRequestsLayoutRoute', layoutRouteSchema);
   if (!layout) throw new Error(`GitHub's page for ${pull.repo.owner}/${pull.repo.name}#${pull.number} carries no pull request data`);
   return layout;
+}
+
+/**
+ * Where the PR's page says its stack comes from, before the stack stage answers: GitHub's own stack, Graphite's comment,
+ * or, for a PR based on a branch other than the repository's default, likely the branches, as another open PR may be
+ * from that branch; the stack stage may find none (a PR on a release branch). A PR on the default branch that others sit
+ * on shows its stack only once the stack stage answers.
+ */
+function stackSourceOf(page: Document, layout: LayoutRoute): PrStages['header']['stackSource'] {
+  if (layout.stack?.pulls?.length) return 'native';
+  if (graphiteStackComment(page)) return 'graphite-comment';
+  const defaultBranch = layout.repository?.defaultBranch;
+  if (defaultBranch && layout.pullRequest.baseBranch !== defaultBranch) return 'branches';
+  return 'none';
 }
 
 /** page_data/tab_counts (the fields read here). */
@@ -334,6 +363,7 @@ const answers = {
   assignees: new Map<string, Promise<z.infer<typeof assigneesAnswer> | null>>(),
   stackMergeability: new Map<string, Promise<z.infer<typeof stackMergeabilityAnswer> | null>>(),
   authorsOpenPulls: new Map<string, Promise<PrSummary[]>>(),
+  openPullsByBranch: new Map<string, Promise<PrSummary[]>>(),
 } satisfies Record<GitHubRequest, Map<string, Promise<unknown>>>;
 
 type GitHubAnswers = ReturnType<typeof answersFor>;
@@ -354,7 +384,8 @@ type GitHubRequest =
   | 'labels'
   | 'assignees'
   | 'stackMergeability'
-  | 'authorsOpenPulls';
+  | 'authorsOpenPulls'
+  | 'openPullsByBranch';
 
 interface Pull {
   repo: RepoRef;
@@ -385,7 +416,7 @@ const layoutRouteSchema = z.object({
   }),
   stack: z.nullish(nativeStackSchema),
   /** The base repository; `id` is its database id. */
-  repository: z.nullish(z.object({ id: z.nullish(z.number()) })),
+  repository: z.nullish(z.object({ id: z.nullish(z.number()), defaultBranch: z.nullish(z.string()) })),
   mergeStatusButtonData: z.nullish(z.object({ defaultMergeMethod: z.nullish(z.enum(['MERGE', 'SQUASH', 'REBASE'])) })),
   user: z.nullish(z.object({ canEditTitle: z.nullish(z.boolean()) })),
 });

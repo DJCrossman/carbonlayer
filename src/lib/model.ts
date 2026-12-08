@@ -243,8 +243,11 @@ export const stackSchema = z.object({
   /** Index of the PR being viewed in `entries`. */
   currentIndex: z.number(),
   trunk: z.string(),
-  /** Where the ordering came from; 'none' means a single, unstacked PR. */
-  source: z.enum(['native', 'graphite-comment', 'none']),
+  /**
+   * Where the ordering came from: GitHub's own stack, Graphite's comment, or, with neither, the branches of the author's
+   * open PRs ('branches'); 'none' means a single, unstacked PR.
+   */
+  source: z.enum(['native', 'graphite-comment', 'branches', 'none']),
 });
 
 export type Stack = z.infer<typeof stackSchema>;
@@ -502,7 +505,10 @@ export const prStagesSchema = z.object({
     }),
     {
       viewerLogin: z.string(),
-      /** Where the page shows a stack coming from (GitHub's own, or Graphite's comment); the `stack` stage has the final word. */
+      /**
+       * Where the page shows a stack coming from (GitHub's own, Graphite's comment, or likely the branches, for a PR on a
+       * branch other than the repository's default); the `stack` stage has the final word.
+       */
       stackSource: stackSchema.shape.source,
     },
   ),

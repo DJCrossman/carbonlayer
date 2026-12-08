@@ -1,6 +1,7 @@
 // PR page fixtures for the dev harness (`app.html?fixtures=1#/pr/acme/widgets/42`): a three-PR stack in
 // acme/widgets. #41 (bottom) is approved and green, #42 (middle) has review feedback and a failing check, both
 // mona's; #43 (top) is the viewer's own draft; and mona's closed #40 branches off #41 beside #42, a fork off the stack's line.
+// That stack is the one Graphite's comment lists; mona's #50 ← #51 ← #52 is one only their branches make.
 // The viewer, octocat, may edit #41's and #42's descriptions and their own comment on #42's diff, the one with
 // `editableMarkdown` (GitHub lets a repository's writers edit others' comments too, which CarbonLayer does not offer), and
 // hide some of #42's comments, those `hideable`; hubot's preview comment on #41 is hidden as outdated. Patches are written as line arrays so blank context lines keep their
@@ -174,6 +175,41 @@ const stackForks: StackEntry[] = [
     nativeStack: null,
     conversations: { resolved: 0, total: 0 },
     parentNumber: 41,
+  },
+];
+
+// A stack only its branches make, with neither GitHub's stack nor Graphite's comment on its pages (as
+// offstreetparking/core#10516-#10525 stood): mona's #50 on main, #51 on #50's head branch and #52 on #51's, each as #41 is.
+const branchStackEntries: StackEntry[] = [
+  {
+    ...summary41,
+    id: 'PR_fixture50',
+    number: 50,
+    title: 'Add zone schedules',
+    url: 'https://github.com/acme/widgets/pull/50',
+    headRefName: 'mona/zone-schedules',
+    baseRefName: 'main',
+    parentNumber: null,
+  },
+  {
+    ...summary41,
+    id: 'PR_fixture51',
+    number: 51,
+    title: 'Close zones on their schedule',
+    url: 'https://github.com/acme/widgets/pull/51',
+    headRefName: 'mona/zone-schedule-runner',
+    baseRefName: 'mona/zone-schedules',
+    parentNumber: 50,
+  },
+  {
+    ...summary41,
+    id: 'PR_fixture52',
+    number: 52,
+    title: 'Show zone schedules in the operator console',
+    url: 'https://github.com/acme/widgets/pull/52',
+    headRefName: 'mona/zone-schedule-ui',
+    baseRefName: 'mona/zone-schedule-runner',
+    parentNumber: 51,
   },
 ];
 
@@ -1005,6 +1041,19 @@ export const prFixtures: PrDetail[] = [
     viewerCanMerge: false,
     stack: { entries: [], forks: [], currentIndex: 0, trunk: 'main', source: 'none' },
   },
+  // The stack only its branches make, each PR's page otherwise #41's.
+  ...branchStackEntries.map(
+    ({ id, number, title, url, headRefName, baseRefName }, index): PrDetail => ({
+      ...detail41,
+      id,
+      number,
+      title,
+      url,
+      headRefName,
+      baseRefName,
+      stack: { entries: branchStackEntries, forks: [], currentIndex: index, trunk: 'main', source: 'branches' },
+    }),
+  ),
 ];
 
 /**
