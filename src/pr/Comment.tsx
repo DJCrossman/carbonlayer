@@ -1,6 +1,6 @@
 // A GitHub comment as the PR page shows it (timeline comments, review bodies, thread comments), and the
 // Markdown HTML GitHub renders for it.
-import { Fragment, useEffect, useRef, useState, type MouseEvent, type ReactNode, type Ref } from 'react';
+import { Fragment, useEffect, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode, type Ref } from 'react';
 import type { HideReason, UserRef } from '../lib/model';
 import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
@@ -251,9 +251,20 @@ export function EditButton({ subject = 'comment', onClick, ref }: { subject?: 'c
 /**
  * The ⋯ at the end of a comment's header, as GitHub's comment menu, seen as the Copy link is (comment.css): its groups of
  * items, a separator between each two, Delete in red. `onOpen` runs as it opens, before the click moves anything. Esc closes
- * it and gives the focus back to the ⋯. The description has one too, in its top corner (PrPage).
+ * it and gives the focus back to the ⋯. The description has one too, in its top corner (PrPage). An inbox section's copy
+ * menu is one opened by a ghost button of its own in place of the ⋯ (`trigger`, InboxSection).
  */
-export function CommentMenu({ disabled, groups, onOpen }: { disabled: boolean; groups: MenuItem[][]; onOpen: () => void }) {
+export function CommentMenu({
+  disabled,
+  groups,
+  onOpen,
+  trigger,
+}: {
+  disabled: boolean;
+  groups: MenuItem[][];
+  onOpen?: () => void;
+  trigger?: Pick<ComponentProps<typeof Button>, 'icon' | 'className' | 'title' | 'aria-label'>;
+}) {
   const [open, setOpen] = useState(false);
   const menu = useRef<HTMLDivElement | null>(null);
   const button = useRef<HTMLButtonElement | null>(null);
@@ -280,22 +291,38 @@ export function CommentMenu({ disabled, groups, onOpen }: { disabled: boolean; g
 
   return (
     <div className="pr-menu pr-comment-menu" ref={menu}>
-      <button
-        ref={button}
-        type="button"
-        className="pr-comment-more"
-        aria-label="More comment actions"
-        title="More actions"
-        aria-haspopup="menu"
-        aria-expanded={open}
-        disabled={disabled}
-        onClick={() => {
-          if (!open) onOpen();
-          setOpen(!open);
-        }}
-      >
-        <Icon name="kebab-horizontal" size={14} />
-      </button>
+      {trigger ? (
+        <Button
+          ref={button}
+          variant="ghost"
+          size="sm"
+          {...trigger}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          disabled={disabled}
+          onClick={() => {
+            if (!open) onOpen?.();
+            setOpen(!open);
+          }}
+        />
+      ) : (
+        <button
+          ref={button}
+          type="button"
+          className="pr-comment-more"
+          aria-label="More comment actions"
+          title="More actions"
+          aria-haspopup="menu"
+          aria-expanded={open}
+          disabled={disabled}
+          onClick={() => {
+            if (!open) onOpen?.();
+            setOpen(!open);
+          }}
+        >
+          <Icon name="kebab-horizontal" size={14} />
+        </button>
+      )}
       {open && (
         <div className="pr-menu-list" role="menu">
           {groups.map((items, group) => (

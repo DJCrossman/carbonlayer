@@ -1,10 +1,12 @@
-// One inbox view as a collapsible card, laid out like Graphite's inbox: header "Name N" with a gear that opens the section
-// editor, a column header row (sortable Title, Changes and Updated; icons over the Review, CI and Merge columns), then one
-// dense row per PR in fixed columns so the status icons line up (skeleton rows while loading). Every icon in a row says
-// what it means on hover.
+// One inbox view as a collapsible card, laid out like Graphite's inbox: header "Name N" with a copy button that copies
+// the PRs the section lists and a gear that opens the section editor, a column header row (sortable Title, Changes and
+// Updated; icons over the Review, CI and Merge columns), then one dense row per PR in fixed columns so the status icons
+// line up (skeleton rows while loading). Every icon in a row says what it means on hover.
 import { useEffect, useEffectEvent, useRef, type MouseEvent } from 'react';
+import { copyPullRequests } from '../app/copy-pull-request';
 import type { GraphiteStackPlace, PrEnrichment, PrSummary, ReviewerSummary, StackEntry, View, ViewResult } from '../lib/model';
 import { sectionCount } from '../lib/views';
+import { CommentMenu } from '../pr/Comment';
 import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
 import { Card } from '../ui/Card';
@@ -80,6 +82,11 @@ export function InboxSection({
 }) {
   const expanded = view.collapsed !== true;
   const empty = result?.prs.length === 0;
+  // What the copy menu copies: the rows the section lists itself, in the order it shows them, never the context rows
+  // grouping by stack adds; none while its rows wait for their stacks. Those GitHub has beyond them are left out, and
+  // counted in the toast.
+  const listed = result && !awaitingStacks ? result.prs.filter((pr) => !contextPlaces?.has(pr.id)) : [];
+  const notLoaded = result && more !== 'none' ? result.totalCount - listed.length : 0;
   return (
     <Card
       className="gg-section"
@@ -94,6 +101,19 @@ export function InboxSection({
               result && <span className="gg-section__count">{sectionCount(result)}</span>
             )}
           </button>
+          {/* It names no keys: the copy keys copy the row under the pointer, not the section. */}
+          <CommentMenu
+            disabled={listed.length === 0}
+            trigger={{ icon: 'copy', className: 'gg-section__copy', title: 'Copy pull requests', 'aria-label': `Copy pull requests in ${view.name}` }}
+            groups={[
+              [
+                { label: 'Copy IDs', icon: 'git-pull-request', onSelect: () => void copyPullRequests(listed, 'copy-number', notLoaded) },
+                { label: 'Copy URLs', icon: 'link-external', onSelect: () => void copyPullRequests(listed, 'copy-url', notLoaded) },
+                { label: 'Copy titles', icon: 'heading', onSelect: () => void copyPullRequests(listed, 'copy-title', notLoaded) },
+                { label: 'Copy titles as links', icon: 'link', onSelect: () => void copyPullRequests(listed, 'copy-title-link', notLoaded) },
+              ],
+            ]}
+          />
           <Button variant="ghost" size="sm" icon="gear" className="gg-section__edit" aria-label={`Edit ${view.name}`} title="Edit section" onClick={onEdit} />
         </>
       }

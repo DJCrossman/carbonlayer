@@ -591,7 +591,10 @@ inbox the row under the pointer, else the row j / k selected, else nothing. ⌘C
 selected, in a diff's shadow root too (the document's selection reads as collapsed there, but its type is `Range`). Only
 the focused document may write to the clipboard, so for a copy key typed on GitHub's page the content script focuses the
 frame before forwarding it, and keeps it from GitHub and Chrome; ⌘C with text selected on GitHub's page stays GitHub's.
-The legend has no room for them; Linear's ⌘⇧, for the URL is not bound.
+The legend has no room for them; Linear's ⌘⇧, for the URL is not bound. Beside each inbox section's gear, a copy button
+opens Linear's copy menu for the PRs the section lists, in its order (`copyPullRequests`): Copy IDs (`#9003, #9004`,
+`acme/api#91` once they span repositories), URLs and titles one a line, and titles as links (a `<ul>` of anchors, a
+Markdown list). It leaves out the context rows grouping by stack adds, and the rows not loaded, which its toast counts.
 
 ## Organizations (inbox)
 

@@ -1,6 +1,8 @@
 // Linear's copy shortcuts, which the PR page has for its pull request and the inbox for the row under the pointer: ⌘.
 // copies the PR's number, ⌘C its title as a link and ⌘, its URL (Ctrl for ⌘ off macOS), and a toast says what was
 // copied. Each page's keyboard handling leaves ⌘C to the browser while text is selected or a text field has focus.
+// An inbox section's copy menu copies every PR it lists the same ways, and their titles alone, as Linear's does for a
+// selection of issues.
 import type { PrSummary } from '../lib/model';
 import { showToast } from '../ui/Toast';
 
@@ -11,6 +13,24 @@ export async function copyPullRequest(pr: Pick<PrSummary, 'number' | 'title' | '
     // Only the focused document may write: a key typed on GitHub's page moves the focus here first (github.content.ts).
     await navigator.clipboard.write([new ClipboardItem(data)]);
     showToast(`Copied ${subject}`);
+  } catch (reason) {
+    showToast(`Could not copy ${subject}: ${reason instanceof Error ? reason.message : String(reason)}`, 'danger');
+  }
+}
+
+/**
+ * Puts the PRs' numbers, URLs, titles, or titles linked to them on the clipboard in one write, and says so in a toast,
+ * with how many more GitHub has that were not loaded (`notLoaded`), which the copy leaves out.
+ */
+export async function copyPullRequests(
+  prs: ReadonlyArray<Pick<PrSummary, 'repo' | 'number' | 'title' | 'url'>>,
+  action: CopyAction | 'copy-title',
+  notLoaded: number,
+): Promise<void> {
+  const { data, subject } = pullRequestsCopy(prs, action);
+  try {
+    await navigator.clipboard.write([new ClipboardItem(data)]);
+    showToast(`Copied ${subject}${notLoaded > 0 ? ` · ${notLoaded} not loaded` : ''}`);
   } catch (reason) {
     showToast(`Could not copy ${subject}: ${reason instanceof Error ? reason.message : String(reason)}`, 'danger');
   }
@@ -40,6 +60,44 @@ export function pullRequestCopy(pr: Pick<PrSummary, 'number' | 'title' | 'url'>,
     }
     case 'copy-url':
       return { data: { 'text/plain': pr.url }, subject: 'URL' };
+  }
+}
+
+/**
+ * What copying several PRs puts on the clipboard, in their order, and how its toast counts them. Their numbers go on one
+ * line, as GitHub links "#9003" within its repository and "acme/api#91" anywhere, the latter once they come from more
+ * than one repository; URLs and titles go one a line. Titles as links go as a bulleted list of links for apps that paste
+ * rich text (Slack, Linear, Docs), and as a Markdown list for those that paste plain text.
+ */
+export function pullRequestsCopy(
+  prs: ReadonlyArray<Pick<PrSummary, 'repo' | 'number' | 'title' | 'url'>>,
+  action: CopyAction | 'copy-title',
+): { data: Record<string, string>; subject: string } {
+  const plural = prs.length === 1 ? '' : 's';
+  switch (action) {
+    case 'copy-number': {
+      const repositories = new Set(prs.map((pr) => `${pr.repo.owner}/${pr.repo.name}`.toLowerCase()));
+      return {
+        data: { 'text/plain': prs.map((pr) => (repositories.size > 1 ? `${pr.repo.owner}/${pr.repo.name}#${pr.number}` : `#${pr.number}`)).join(', ') },
+        subject: `${prs.length} PR ID${plural}`,
+      };
+    }
+    case 'copy-url':
+      return { data: { 'text/plain': prs.map((pr) => pr.url).join('\n') }, subject: `${prs.length} URL${plural}` };
+    case 'copy-title':
+      return { data: { 'text/plain': prs.map((pr) => pr.title).join('\n') }, subject: `${prs.length} title${plural}` };
+    case 'copy-title-link': {
+      const list = document.createElement('ul');
+      for (const pr of prs) {
+        const item = document.createElement('li');
+        item.append(Object.assign(document.createElement('a'), { href: pr.url, textContent: pr.title }));
+        list.append(item);
+      }
+      return {
+        data: { 'text/html': list.outerHTML, 'text/plain': prs.map((pr) => `- [${pr.title}](${pr.url})`).join('\n') },
+        subject: `${prs.length} link${plural}`,
+      };
+    }
   }
 }
 

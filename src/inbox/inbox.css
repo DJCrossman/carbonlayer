@@ -232,6 +232,31 @@
 .gg-section__edit:focus-visible {
   opacity: 1;
 }
+/* The copy button before the gear, seen as the gear is, and while its menu is open. */
+.gg-section .gg-section__copy {
+  opacity: 0;
+}
+.gg-section .gg-card__header:hover .gg-section__copy,
+.gg-section__copy:focus-visible,
+.gg-section__copy[aria-expanded='true'] {
+  opacity: 1;
+}
+/* Its menu is fixed to it, so the card's clipping cannot cut it off and the next card cannot cover it, and opens above it
+   when there is no room below; only the open menu's button is the anchor. Under the sticky top bar, as its header is, and
+   in the items' own weight, not the header's. */
+.gg-section .pr-menu > [aria-expanded='true'] {
+  anchor-name: --gg-section-menu;
+}
+.gg-section .pr-menu-list {
+  position: fixed;
+  position-anchor: --gg-section-menu;
+  top: anchor(bottom);
+  right: anchor(right);
+  z-index: 9;
+  margin-top: 4px;
+  font-weight: 400;
+  position-try-fallbacks: flip-block;
+}
 .gg-section__chevron {
   color: var(--gg-fg-muted);
 }
