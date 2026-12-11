@@ -18,11 +18,32 @@ import { mergeCommit, type MergeMethod, type RpcMethod, type RpcMethods } from '
 export const STACK_MERGES = 'stackMerges';
 
 /**
+ * GitHub's refusals that say it is not ready yet, in its words, matched on their stable part whatever the case: a passing
+ * state of the PR or its stack, with nothing for the reader to change, so the same request goes again a moment later
+ * (isGitHubNotReadyYet). Any other refusal is GitHub's answer. The sources, and the refusals left out because none says
+ * what they mean, are in docs/research/github-web-mutations.md (item 4, "Refusals").
+ */
+export const NOT_READY_YET = {
+  /**
+   * "Another stack operation is in progress. Please try again.": GitHub finishing another operation on the stack
+   * (VERIFIED for a stack's auto-merge on offstreetparking/core, 2026-11-25; for its merge UNVERIFIED).
+   */
+  stackBusy: /another stack operation is in progress/i,
+  /**
+   * "Base branch was modified. Review and try the merge again.": the base moved between GitHub making the merge commit and
+   * merging it (GitHub's answer on cli/cli#8092, for GraphQL's mergePullRequest; from `page_data/merge` UNVERIFIED). Only
+   * the base moved, so the PR's own commits are those the reader saw, which `pr.merge` checks before each send.
+   */
+  baseMoved: /base branch was modified/i,
+};
+
+/**
  * The stack merge one step on, from what GitHub says now: started, it looks at the stack and rebases it first where
  * GitHub says it must be rebased, or, when asked to, where it is behind its base; then it waits until nothing stands in
  * the way (whatTheStackWaitsFor), merges, and follows the merge until GitHub says it is done. Waiting, it rebases the
  * stack wherever whatTheStackWaitsFor says to, then waits again. GitHub's refusal of a rebase or a merge stops it, in
- * GitHub's words; a request that could not reach GitHub, or a read that failed, leaves it where it was, saying why
+ * GitHub's words, but for a merge GitHub is not ready for yet (isGitHubNotReadyYet), sent again at the next step for 10
+ * minutes; a request that could not reach GitHub, or a read that failed, leaves it where it was, saying why
  * (`trouble`), for the next step to try again. Six hours after it started, a merge still waiting stops; one merging
  * when ready has no time cap, and looks at the stack less often the longer it has waited unchanged. A step with nothing
  * to do yet returns `merge` itself.
@@ -126,6 +147,10 @@ export async function advanceStackMerge(merge: StackMerge, github: GitHubThrough
             if (!(error instanceof UnansweredRequest)) {
               // Pushed to since it looked, merging when ready looks at the stack again: only GitHub's own refusal stops it.
               if (merge.whenReady && (await github.ask('pr.fetchHeader', pull)).headOid !== expectedHeadOid) return { ...merge, trouble: null, step: { kind: 'waiting', for: null } };
+              // GitHub not ready yet merged nothing, so the merge is not sent (`sentAt` stays null) and goes again at the
+              // next step, for 10 minutes from GitHub's first such refusal, as GitHub merges a stack in moments otherwise.
+              const notReadySince = step.notReadySince ?? now;
+              if (isGitHubNotReadyYet(error) && now - notReadySince < 10 * 60_000) return { ...merge, trouble: error.message, step: { kind: 'merging', sentAt: null, notReadySince } };
               return stop(error instanceof Error ? error.message : String(error));
             }
             return { ...merge, trouble: error.message, step: error.reachedTab ? { kind: 'merging', sentAt: now } : step };
@@ -222,36 +247,58 @@ export function isUnderWay(merge: StackMerge): boolean {
  * instead, in the background: a stack merge `whenReady`, which goes by GitHub's own merge rules and also waits for every
  * optional check to finish (one that fails does not hold it, as on GitHub), rebases the stack before it merges only where
  * GitHub says it must be rebased (whatTheStackWaitsFor), and merges with the commit GitHub proposes
- * then. Where GitHub refuses it while it finishes another operation on the stack ("Another stack operation is in
- * progress. Please try again."), it is asked again, 2 s later, then each time 1.5 times as long after, up to 15 s, for
- * 3 minutes from that first refusal (`onBusy`), after which GitHub's last refusal is the page's to show; `signal` stops
- * it asking, before a request and while it waits, rejecting with its reason. Any other refusal is GitHub's, for the
- * page to show as it does. Resolves with who will merge it.
+ * then. Where GitHub refuses it as not ready yet (isGitHubNotReadyYet), as while it finishes another operation on the
+ * stack ("Another stack operation is in progress. Please try again."), it is asked again (askUntilGitHubIsReady) for 3
+ * minutes from that first refusal (`onBusy`, in GitHub's words), after which GitHub's last refusal is the page's to
+ * show; `signal` stops it asking, before a request and while it waits, rejecting with its reason. Any other refusal is
+ * GitHub's, for the page to show as it does. Resolves with who will merge it.
  */
 export async function mergeStackWhenReady(
   prId: string,
   stack: Pick<StackMergeRequest, 'repo' | 'number' | 'prs' | 'trunk' | 'method' | 'expectedHeadOid'>,
   source: { setAutoMerge(prId: string, enabled: boolean, method: MergeMethod): Promise<void>; startStackMerge(request: StackMergeRequest): Promise<void> },
-  { signal, onBusy }: { signal?: AbortSignal; onBusy?: () => void } = {},
+  { signal, onBusy }: { signal?: AbortSignal; onBusy?: (refusal: string) => void } = {},
 ): Promise<'github' | 'carbonlayer'> {
   // On offstreetparking/core (2026-11-25) GitHub refused it right after a PR below merged and every branch of the
   // stack was force-pushed, and took the same request less than two minutes later with checks still running: what it
   // waits for is another stack operation, not the checks. Which operation held it is UNVERIFIED.
-  let busySince: number | undefined;
+  try {
+    await askUntilGitHubIsReady(() => source.setAutoMerge(prId, true, stack.method), { giveUpAfter: 3 * 60_000, signal, onNotReady: onBusy });
+    return 'github';
+  } catch (error) {
+    if (!(error instanceof Error) || !/stack auto-merge is not enabled/i.test(error.message)) throw error;
+  }
+  await source.startStackMerge({ ...stack, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true });
+  return 'carbonlayer';
+}
+
+/** Whether GitHub refused a request because it is not ready for it yet (NOT_READY_YET): the same request may go again. */
+export function isGitHubNotReadyYet(error: unknown): error is Error {
+  return error instanceof Error && Object.values(NOT_READY_YET).some((refusal) => refusal.test(error.message));
+}
+
+/**
+ * Sends a request (`send`) and, while GitHub refuses it as not ready yet (isGitHubNotReadyYet), sends it again: 2 s
+ * later, then each time 1.5 times as long after, up to 15 s, for `giveUpAfter` ms from its first such refusal, after
+ * which GitHub's last refusal is the caller's. `onNotReady` hears that first refusal, in GitHub's words; `signal` stops
+ * it, before a request and while it waits, rejecting with its reason. Any other refusal is passed on at once.
+ */
+export async function askUntilGitHubIsReady<T>(
+  send: () => Promise<T>,
+  { giveUpAfter, signal, onNotReady }: { giveUpAfter: number; signal?: AbortSignal; onNotReady?: (refusal: string) => void },
+): Promise<T> {
+  let refusedSince: number | undefined;
   for (let wait = 2_000; ; wait = Math.min(wait * 1.5, 15_000)) {
     signal?.throwIfAborted();
     try {
-      await source.setAutoMerge(prId, true, stack.method);
-      return 'github';
+      return await send();
     } catch (error) {
-      if (!(error instanceof Error)) throw error;
-      if (/stack auto-merge is not enabled/i.test(error.message)) break;
-      if (!/another stack operation is in progress/i.test(error.message)) throw error;
-      if (busySince === undefined) {
-        busySince = Date.now();
-        onBusy?.();
+      if (!isGitHubNotReadyYet(error)) throw error;
+      if (refusedSince === undefined) {
+        refusedSince = Date.now();
+        onNotReady?.(error.message);
       }
-      if (Date.now() - busySince >= 3 * 60_000) throw error;
+      if (Date.now() - refusedSince >= giveUpAfter) throw error;
     }
     signal?.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
@@ -266,8 +313,6 @@ export async function mergeStackWhenReady(
       );
     });
   }
-  await source.startStackMerge({ ...stack, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true });
-  return 'carbonlayer';
 }
 
 /** GitHub, asked through a github.com tab's content script: the RPC the app's frame makes (src/lib/rpc.ts). */
@@ -365,12 +410,15 @@ export const stackMergeSchema = z.extend(stackMergeRequestSchema, {
      * `unchangedSince` since when the stack has waited for the same thing at the same heads, which pace its next look.
      */
     z.object({ kind: z.literal('waiting'), for: z.nullable(stackWaitSchema), lookedAt: z.optional(z.number()), unchangedSince: z.optional(z.number()) }),
-    /** `sentAt` once GitHub has been asked to merge (or may have been). */
-    z.object({ kind: z.literal('merging'), sentAt: z.nullable(z.number()) }),
+    /**
+     * `sentAt` once GitHub has been asked to merge (or may have been); `notReadySince` from GitHub's first refusal of the
+     * merge as not ready yet (isGitHubNotReadyYet), absent until then.
+     */
+    z.object({ kind: z.literal('merging'), sentAt: z.nullable(z.number()), notReadySince: z.optional(z.number()) }),
     z.object({ kind: z.literal('merged') }),
     z.object({ kind: z.literal('stopped'), reason: z.string() }),
   ]),
-  /** Why GitHub could not be asked, or did not answer, the last time; the next step tries again. */
+  /** Why GitHub could not be asked, did not answer, or was not ready yet, the last time; the next step tries again. */
   trouble: z.nullable(z.string()),
 });
 

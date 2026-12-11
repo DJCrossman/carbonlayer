@@ -491,7 +491,12 @@ what GitHub's merge box says that way does to a stack), the PRs this one first, 
 PRs" (⌘↵). Esc and ✕ close it, the focus goes round inside it and back to its opener. GitHub's own stack merge edits a
 commit only for a merge commit, this PR's, so only then does this PR's row offer "Commit details": GitHub's proposal
 (`pr.proposedMergeCommit`, its merge box for that method), which `pr.merge` sends as written. A stack only Graphite's
-comment lists still merges a PR at a time, with the sidebar's inline confirm.
+comment lists still merges a PR at a time, with the sidebar's inline confirm. That confirm's merge (`merge` in
+`src/pr/PrPage.tsx`) goes again while GitHub refuses it as not ready yet (`isGitHubNotReadyYet` in
+`src/lib/stack-merges.ts`: busy with another stack operation, or its base moved as it merged; the sources are in
+`docs/research/github-web-mutations.md`), 2 s later, then 1.5 times as long after, up to 15 s, for 2 minutes, its button
+busy and a toast saying so once, before GitHub's last refusal shows as any other; each send first checks the head is
+still the one the reader saw, so a retry never merges commits pushed meanwhile, and leaving the page stops it.
 
 Graphite's "Ignore optional CI status checks during merge process" and "Always rebase branches before merge" are its own
 engine's; GitHub's stack merge has neither (its rebase is a request of its own, and it waits for nothing short of
@@ -511,9 +516,11 @@ each can merge with those below it (READY, its requirements MERGEABLE), then sen
 dialog's method and commit, and follows it until the PR's header says MERGED. A failing required check (an optional one
 too when unticked), a PR merged or closed meanwhile or pushed to since the merge started (each PR's head as it first saw
 it, and again after its own rebase), conflicts, a rebase or merge GitHub refused (in its words), six hours of waiting,
-or ten minutes without GitHub merging what it was asked to, stop it, saying why. A step that could not reach GitHub
-stays where it was, saying why, and is tried again; a write whose tab went away before answering is followed by GitHub's
-state rather than sent again. Each step asks GitHub through a github.com tab's content script
+or ten minutes without GitHub merging what it was asked to, stop it, saying why. A merge GitHub refuses as not ready yet
+(`isGitHubNotReadyYet`) merged nothing, so it stays unsent and goes again at the next step, saying why, for 10 minutes
+from the first such refusal (`notReadySince`), then stops in GitHub's words. A step that could not reach GitHub stays
+where it was, saying why, and is tried again; a write whose tab went away before answering is followed by GitHub's state
+rather than sent again. Each step asks GitHub through a github.com tab's content script
 (`browser.tabs.sendMessage` with an RPC request, which the content script reads and answers as it does the frame's): the
 tab that answered last, else one showing the PR, else any; the content script writes only to a PR whose page it has
 loaded, so a step that writes loads its header first. With no tab to ask, the worker opens the PR's own GitHub page
@@ -529,13 +536,15 @@ native stack turns auto-merge on the way GitHub's stack does, `enqueue_stack` wi
 it and the open PRs below it that are not queued, and while it is on the status card says so in GitHub's words; it goes
 off with `disable_auto_merge`, as for a PR alone. While GitHub finishes another stack operation it refuses that request
 ("Another stack operation is in progress. Please try again.", seen right after a merge below and a restack, not for
-running checks): CarbonLayer asks again, 2 s later and then each time 1.5 times as long after, up to 15 s, for 3 minutes
-before it shows GitHub's refusal as any other, with the switch on and a toast saying so once; turning the switch off,
-another method or leaving the page stops it asking, and that change goes once a request still on its way has its answer
-(turning it off sends nothing where GitHub never took the "on"). While it is on, the stack card's row for each PR it
-covers reads Graphite's "will merge when ready" after its age: the PRs the viewed PR's merge box marks (each STACK
-entry's `pull.isInAutoMergeRange`, `autoMergeRange` in `mergeState`), which the page puts on the stack's entries
-(`StackEntry.willMergeWhenReady`), so they follow the switch as the merge box reloads.
+running checks), and so any request GitHub refuses as not ready yet (`isGitHubNotReadyYet`), a PR alone's
+`enable_auto_merge` too: CarbonLayer asks again (`askUntilGitHubIsReady`), 2 s later and then each time 1.5 times as
+long after, up to 15 s, for 3 minutes before it shows GitHub's refusal as any other, with the switch on and a toast
+saying so once ("GitHub isn't ready to turn on Merge when ready yet" for a refusal other than another stack
+operation's); turning the switch off, another method or leaving the page stops it asking, and that change goes once a
+request still on its way has its answer (turning it off sends nothing where GitHub never took the "on"). While it is on,
+the stack card's row for each PR it covers reads Graphite's "will merge when ready" after its age: the PRs the viewed
+PR's merge box marks (each STACK entry's `pull.isInAutoMergeRange`, `autoMergeRange` in `mergeState`), which the page
+puts on the stack's entries (`StackEntry.willMergeWhenReady`), so they follow the switch as the merge box reloads.
 
 Where GitHub refuses its stack auto-merge to the repository, in its words "Stack auto-merge is not enabled." (matched
 whatever the case; any other refusal is a toast, as ever), CarbonLayer merges the stack when it is ready itself

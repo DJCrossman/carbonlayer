@@ -108,6 +108,55 @@ No Relay / persisted-query ids and, reactions aside, no `authenticity_token` are
    first FAILED PULL_REQUEST_RULES condition without a FAILED `ruleRollups` entry of `ruleType` AUTHORIZATION
    (`isUserBlockedFromPushing`), and the PR open and not in the merge queue. Routes (module `UTz`): `stackRebase:
    "stack_rebase"`, `stackRebaseStatus: "stack_rebase_status"`.
+   **Refusals** (read 2026-12-11; nothing sent): what GitHub says when it will not merge or turn on auto-merge, and
+   which of it CarbonLayer sends again. Sources: the bundles of a public PR page signed out (cli/cli#15293, all 1,932
+   chunks its runtime `wp-runtime-4d66b5e86afde4ac.js` names), GitHub's docs, and read-only `gh` on
+   offstreetparking/core. GitHub's own pages send none of these again by themselves. The React merge box
+   (`98946-475558d589ea124a.js`) throws a `MergeError` from `merge`, `enable_auto_merge` and `enqueue_stack` (AUTO_MERGE
+   and DIRECT_MERGE) with the answer's `error` ("Unknown error occurred" without one) and `metadata.ruleErrors`; the
+   confirm's `onError` lists the rule errors, or shows the message, and does nothing else: no text is matched, and its
+   mutations set no `retry`. A stack's DIRECT_MERGE polls `merge_request_status/<uuid>` (1 s, ×1.5, "Async merge polling
+   timed out" after 10 minutes) and throws a `failed` status's `error` the same way. Its fetch helpers (module `793871`
+   in `48740-33a3333d767ff1f1.js`) turn any 5xx into "The server is currently unable to perform this operation. Please
+   try again later." and a failed fetch into "Unable to perform this operation. Please check your internet connection
+   and try again later." No chunk holds "Another stack operation", "Base branch was modified", "Head branch was
+   modified", "is not mergeable" or "clean status": the words are the server's. While `mergeStateStatus` is UNKNOWN the
+   merge box's button is inactive, "Checking for the ability to merge automatically" ("…to merge stack" in a stack), so
+   GitHub's page never sends a merge then. The classic merge box (`diffs-52812a96a7b4a444.js`) shows a refusal in
+   `.merge-branch-description` and sends the same form again only when "Try again" (`.js-merge-box-try-again`) is
+   clicked. The REST docs say GitHub's asynchronous merge (`PUT …/merge-async`, with the
+   `pending`/`merged`/`enqueued`/`failed` and uuid of `merge_request_status`) "allows certain types of errors to be
+   retried" in the background, not which. A refusal leaves nothing on a PR's timeline, so those met on core could not be
+   read back; GitHub's own auto-merge turned off does (`AutoMergeDisabledEvent.reasonCode`): on core's last 1,000 PRs
+   since 2026-09-01, `stack_auto_merge_disabled` 9, `superseded` 5, `not_mergeable` 2 (#11251, 2026-12-09 14:26:39 and
+   15:25:54, the rest of its stack `stack_auto_merge_disabled` the same seconds, each before a restack force-pushed the
+   stack), `manually_disabled` 1.
+
+   Class (a), a passing state with nothing for the reader to change, is sent again (`NOT_READY_YET` in
+   `src/lib/stack-merges.ts`, matched on the stable part, whatever the case); (b) needs the reader; (c) is unknown, and
+   is shown as GitHub's answer.
+
+   | Refusal, in GitHub's words | Where | Class | Source |
+   |---|---|---|---|
+   | "Another stack operation is in progress. Please try again." | `enqueue_stack` AUTO_MERGE; DIRECT_MERGE UNVERIFIED | (a) | VERIFIED on core, 2026-11-25 (above); the sentence itself asks to try again |
+   | "Base branch was modified. Review and try the merge again." | GraphQL `mergePullRequest`; from `page_data/merge` UNVERIFIED | (a) | cli/cli#8092: GitHub's andyfeller, after asking GitHub's pull request team (2023-11-16), "the base branch has changed between generating the merge commit and GitHub trying to merge that merge commit", a wait and a retry advised; gh's maintainer samcoe for a retry with backoff (2023-12-04). Only the base moved: `pr.merge` checks the head before each send |
+   | "Head branch was modified. Review and try the merge again." | REST merge, 409 | (b) | REST docs: "Conflict if sha was provided and pull request head did not match": commits the reader has not seen |
+   | "New commits were pushed since this page loaded. Reload and review them before merging." | CarbonLayer's own check before `pr.merge` sends | (b) | `src/lib/github-web/mutations.ts` |
+   | `metadata.ruleErrors` (conflicts, failing required checks, missing reviews) | merge, auto-merge, stack queue | (b) | the merge box lists them for the viewer (`98946-…`) |
+   | "Pull request is in clean status", "… unstable status" | GraphQL `enablePullRequestAutoMerge`; from `enable_auto_merge` UNVERIFIED | (b) | docs: auto-merge is offered "only on pull requests that cannot be merged immediately"; peter-evans/enable-pull-request-automerge#1118, daneden/enable-automerge-action#120. The PR can merge now (unstable: an optional check failing), and asking again gets the same answer: merging it is the reader's call |
+   | "Pull Request is not mergeable" | REST merge, 405; GitHub's own auto-merge (`not_mergeable`) | (c) | REST docs: "Method Not Allowed if merge cannot be performed", conflicts and unmet rules alike; on core#11251 GitHub gave its auto-merge up with it twice. Whether a moment's wait would have done is UNVERIFIED |
+   | "Pull request is not in the correct state to enable auto-merge" | GraphQL `enablePullRequestAutoMerge` | (c) | microsoft/go#344: a maintainer's guess (no branch protection, nothing to wait for), not GitHub's |
+   | "A merge request already exists for this pull request." | REST `merge-async`, 409 with the pending uuid; from `enqueue_stack` UNVERIFIED | (c) | REST docs; GitHub is merging already, so asking again would not help |
+   | `merge_request_status` `failed`, its `error` | `enqueue_stack` DIRECT_MERGE | (c) unless its words are (a)'s | the texts are in neither the bundles nor the docs |
+   | A 5xx, or no answer | any | (c) | GitHub's page says to try again later, but whether the write took effect is unknown; the background follows an unanswered merge by the PR's state |
+   | "Stack auto-merge is not enabled." | `enqueue_stack` AUTO_MERGE | a setting, not a state | above: CarbonLayer merges the stack when ready itself |
+
+   Mergeability still being worked out (UNKNOWN right after a push, a retarget or a rebase) is a passing state too:
+   the REST docs ("Get a pull request") say `mergeable` null means "GitHub has started a background job to compute the
+   mergeability. After giving the job time to complete, resubmit the request." What a merge sent then is refused with is
+   UNVERIFIED; matthiasr (not GitHub's) on cli/cli#8092 ties "Base branch was modified" to it, which is retried either
+   way. No other refusal is retried on a hunch. CarbonLayer's Merge sends (a) again for 2 minutes, Merge when ready for
+   3, and the background stack merge at each step for 10 minutes (ARCHITECTURE.md).
 5. **Viewed**: `POST /{owner}/{repo}/pull/{n}/file_review` `{ path, viewed: "viewed" }`; unviewed: `DELETE`
    same URL `{ path, _method: "delete" }`. Current state: `base_comparison_info` → `diffSummaries[].markedAsViewed`.
 6. **Draft**: `POST P/convert_to_draft` (no body); ready: `POST P/mark_ready_for_review` (optional body).
@@ -594,6 +643,9 @@ one the write asks for a reload), the empty `issue[user_assignee_ids][]`, then t
 | `32261-a8d74fa61bd33ab9.js` | `SPAM:"Spam",ABUSE:"Abuse",OFF_TOPIC:"Off-topic"`; `"LOW_QUALITY"===e?"Low quality"`; `HideCommentActionItems` |
 | `594-e678cb2599a4fabf.js` | `"Reference in a new issue"`; `_Originally posted by @`; `/contact/report-content?`; `viewerCanUnminimize&&nv` |
 | `core-7383d1a290d80b97.js` | `".js-comment-hide-button"`; `".js-comment-unminimize"`; `".minimized-comment"` (the classic menu's Hide and Unhide) |
+| `98946-475558d589ea124a.js` | `this.name="MergeError"`; `"Async merge polling timed out"`; `e instanceof q&&e.ruleErrors.length>0?eM(e.ruleErrors):(eM([]),eI(e.message))` (the merge box's refusals); `"Checking for the ability to merge automatically"` |
+| `48740-33a3333d767ff1f1.js` | `"The server is currently unable to perform this operation. Please try again later."` (module `793871`, any 5xx) |
+| `diffs-52812a96a7b4a444.js` | `".js-merge-box-try-again"`; `getElementsByClassName("merge-branch-description")` (the classic merge box) |
 
 Limits: no POST/PUT/DELETE was sent; bodies come from the code; the signed-out page loads 248 of 1,537
 chunks, but every action above is in those.

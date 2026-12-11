@@ -4,6 +4,7 @@ import type { RpcMethod, RpcMethods } from './rpc';
 import {
   UnansweredRequest,
   advanceStackMerge,
+  askUntilGitHubIsReady,
   isUnderWay,
   mergeStackWhenReady,
   stackMergeMessage,
@@ -286,6 +287,50 @@ describe('advanceStackMerge', () => {
     expect((await advanceStackMerge(unknown, gitHub({ 'pr.fetchHeader': () => header({ state: 'MERGED' }) }), START + 60_000)).step).toEqual({ kind: 'merged' });
   });
 
+  // GitHub's refusals while it is not ready yet, in its words (offstreetparking/core, 2026-11-25; cli/cli#8092).
+  it.each(['Another stack operation is in progress. Please try again.', 'Base branch was modified. Review and try the merge again.'])(
+    'sends a merge GitHub refused as not ready yet again at the next step, as never sent, saying why, and is merged once GitHub takes it: %s',
+    async (refusal) => {
+      let state: PrStages['header']['state'] = 'OPEN';
+      let refusals = 1;
+      const github = gitHub({
+        'pr.fetchHeader': () => header({ state }),
+        'pr.merge': () => {
+          if (refusals-- > 0) throw new Error(refusal);
+          state = 'MERGED';
+        },
+      });
+      const refused = await advanceStackMerge(merge({ heads: { '41': 'h41', '42': 'h42' }, step: { kind: 'merging', sentAt: null } }), github, START);
+      expect(refused.step).toEqual({ kind: 'merging', sentAt: null, notReadySince: START });
+      expect(refused.trouble).toBe(refusal);
+      const next = await advanceStackMerge(refused, github, START + 30_000);
+      expect(next).toMatchObject({ trouble: null, step: { kind: 'merged' } });
+      expect(github.asked.map(([method]) => method)).toEqual(['pr.fetchHeader', 'pr.merge', 'pr.fetchHeader', 'pr.merge', 'pr.fetchHeader']);
+    },
+  );
+
+  it("stops on a merge GitHub is still not ready for 10 minutes after its first refusal, and on any other refusal at once, in GitHub's words", async () => {
+    const refusing = (refusal: string) =>
+      gitHub({
+        'pr.fetchHeader': () => header(),
+        'pr.merge': () => {
+          throw new Error(refusal);
+        },
+      });
+    const baseMoved = 'Base branch was modified. Review and try the merge again.';
+    const notReady = merge({ heads: { '41': 'h41', '42': 'h42' }, step: { kind: 'merging', sentAt: null, notReadySince: START } });
+    expect((await advanceStackMerge(notReady, refusing(baseMoved), START + 9 * 60_000)).step).toEqual({ kind: 'merging', sentAt: null, notReadySince: START });
+    expect((await advanceStackMerge(notReady, refusing(baseMoved), START + 10 * 60_000)).step).toEqual({ kind: 'stopped', reason: baseMoved });
+    // The head moved (GitHub's words and CarbonLayer's own check before it sends) and conflicts need the reader.
+    for (const refusal of [
+      'Head branch was modified. Review and try the merge again.',
+      'New commits were pushed since this page loaded. Reload and review them before merging.',
+      'This branch has conflicts that must be resolved',
+    ]) {
+      expect((await advanceStackMerge(notReady, refusing(refusal), START + 60_000)).step).toEqual({ kind: 'stopped', reason: refusal });
+    }
+  });
+
   describe('merging when ready', () => {
     it('keeps waiting through a failing check and new commits, then merges from the PR at the top with the heads it saw last and the commit GitHub proposes', async () => {
       let readiness: StackReadiness = stack({ 41: [check('build', 'FAILURE'), check('lint', 'SUCCESS')] });
@@ -449,6 +494,20 @@ describe('advanceStackMerge', () => {
       expect((await advanceStackMerge(merging, github, START)).step).toEqual({ kind: 'waiting', for: null });
     });
 
+    it('sends a merge GitHub refused as not ready yet again at the next step, its PR not pushed to', async () => {
+      const github = gitHub({
+        'pr.fetchHeader': () => header(),
+        'pr.merge': () => {
+          throw new Error('Another stack operation is in progress. Please try again.');
+        },
+      });
+      const merging = merge({ whenReady: true, rebaseFirst: false, heads: { '41': 'h41', '42': 'h42' }, step: { kind: 'merging', sentAt: null } });
+      expect(await advanceStackMerge(merging, github, START)).toMatchObject({
+        trouble: 'Another stack operation is in progress. Please try again.',
+        step: { kind: 'merging', sentAt: null, notReadySince: START },
+      });
+    });
+
     it('looks again after a quarter of the time the stack has waited unchanged, every 30 s at first and every 5 minutes at most', async () => {
       const github = gitHub({ 'pr.fetchStackReadiness': () => stack({}, { 42: { status: 'NOT_READY', mergeState: 'BLOCKED' } }) });
       const looked = (waited: number) =>
@@ -561,6 +620,20 @@ describe('mergeStackWhenReady', () => {
     expect(page.started).toEqual([]);
   });
 
+  it("asks again while GitHub says the base branch was modified, as for another stack operation, saying so once in GitHub's words", async () => {
+    vi.useFakeTimers();
+    const baseMoved = 'Base branch was modified. Review and try the merge again.';
+    const page = source(async () => {
+      if (page.asked.length === 1) throw new Error(baseMoved);
+    });
+    const onBusy = vi.fn();
+    const turningOn = mergeStackWhenReady('PR_42', STACK, page, { onBusy });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(turningOn).resolves.toBe('github');
+    expect(page.asked).toHaveLength(2);
+    expect(onBusy.mock.calls).toEqual([[baseMoved]]);
+  });
+
   it("gives the page GitHub's refusal once GitHub has been busy with another stack operation for 3 minutes, asking every 15 s at most until then", async () => {
     vi.useFakeTimers();
     const page = source(async () => {
@@ -602,6 +675,65 @@ describe('mergeStackWhenReady', () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(page.asked).toHaveLength(1);
     expect(page.started).toEqual([]);
+  });
+});
+
+describe('askUntilGitHubIsReady', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  /** A request GitHub refuses with `refusals`, one a send, in order, then takes, answering 'merged'. */
+  const request = (...refusals: string[]) => {
+    const sent: number[] = [];
+    return {
+      sent,
+      send: async () => {
+        sent.push(Date.now());
+        const refusal = refusals[sent.length - 1];
+        if (refusal !== undefined) throw new Error(refusal);
+        return 'merged';
+      },
+    };
+  };
+
+  it.each(['Another stack operation is in progress. Please try again.', 'Base branch was modified. Review and try the merge again.', 'BASE BRANCH WAS MODIFIED'])(
+    "sends again while GitHub is not ready yet, 2 s later, then 1.5 times as long after, saying so once in its words, and answers with GitHub's answer: %s",
+    async (refusal) => {
+      vi.useFakeTimers();
+      const merging = request(refusal, refusal);
+      const onNotReady = vi.fn();
+      const start = Date.now();
+      const merged = askUntilGitHubIsReady(merging.send, { giveUpAfter: 2 * 60_000, onNotReady });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(merged).resolves.toBe('merged');
+      expect(merging.sent.map((at) => at - start)).toEqual([0, 2_000, 5_000]);
+      expect(onNotReady.mock.calls).toEqual([[refusal]]);
+    },
+  );
+
+  it.each([
+    'Head branch was modified. Review and try the merge again.',
+    'New commits were pushed since this page loaded. Reload and review them before merging.',
+    'Pull Request is not mergeable',
+  ])('passes any other refusal on at once, sending once: %s', async (refusal) => {
+    const merging = request(refusal);
+    const onNotReady = vi.fn();
+    await expect(askUntilGitHubIsReady(merging.send, { giveUpAfter: 2 * 60_000, onNotReady })).rejects.toThrow(refusal);
+    expect(merging.sent).toHaveLength(1);
+    expect(onNotReady).not.toHaveBeenCalled();
+  });
+
+  it("gives GitHub's last refusal once it has not been ready for `giveUpAfter`, sending every 15 s at most until then", async () => {
+    vi.useFakeTimers();
+    const baseMoved = 'Base branch was modified. Review and try the merge again.';
+    const merging = request(...Array.from({ length: 20 }, () => baseMoved));
+    const refused = expect(askUntilGitHubIsReady(merging.send, { giveUpAfter: 2 * 60_000 })).rejects.toThrow(baseMoved);
+    // Sent at 0, 2, 5, 9.5, 16.25 and 26.375 s, then every 15 s: the 12th at 116.375 s, the 13th, refused, at 131.375 s.
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(merging.sent).toHaveLength(12);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await refused;
+    expect(merging.sent).toHaveLength(13);
   });
 });
 

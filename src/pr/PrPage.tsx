@@ -14,7 +14,7 @@ import { SIGNED_OUT } from '../lib/github-web/session';
 import type { ChangedFile, PrDetail, PrStage, PrStages, ReactionContent } from '../lib/model';
 import { STAGES_A_WRITE_CHANGES, type MergeCommit, type MergeMethod } from '../lib/rpc';
 import type { Settings } from '../lib/settings';
-import { isUnderWay, mergeStackWhenReady, type StackMerge, type StackMergeRequest } from '../lib/stack-merges';
+import { NOT_READY_YET, askUntilGitHubIsReady, isUnderWay, mergeStackWhenReady, type StackMerge, type StackMergeRequest } from '../lib/stack-merges';
 import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
 import { Icon } from '../ui/Icon';
@@ -149,6 +149,13 @@ function PrView({
   // stopped asking before GitHub took its "on".
   const autoMergeChange = useRef<{ stop: AbortController; stopped: boolean; done?: Promise<boolean> } | null>(null);
   useEffect(() => () => autoMergeChange.current?.stop.abort(), []);
+  // Aborted as the reader leaves the page, which stops a merge GitHub was not ready for asking it again (merge).
+  const leavingPage = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const leaving = new AbortController();
+    leavingPage.current = leaving;
+    return () => leaving.abort();
+  }, []);
   const [legendHidden, setLegendHidden] = useState(() => {
     try {
       return localStorage.getItem('gg:pr-legend-hidden') === '1';
@@ -299,8 +306,31 @@ function PrView({
     return mutate(STAGES_A_WRITE_CHANGES['pr.reopen'], () => source.reopen(pr.id), 'Could not reopen the pull request', { success: `Reopened #${pr.number}` });
   }
 
+  /**
+   * Merges this PR alone. While GitHub refuses as not ready yet (askUntilGitHubIsReady), the merge is sent again for 2
+   * minutes, saying so once, the button busy meanwhile; each send checks first that the head is still the one the reader
+   * saw, so commits pushed meanwhile are never merged. Leaving the page stops it, with nothing merged to report.
+   */
   function merge(method: MergeMethod) {
-    return mutate(STAGES_A_WRITE_CHANGES['pr.merge'], () => source.merge(pr.id, method, pr.headOid), 'Could not merge', { success: `Merged #${pr.number}` });
+    const leaving = leavingPage.current?.signal;
+    return mutate(
+      STAGES_A_WRITE_CHANGES['pr.merge'],
+      async () => {
+        try {
+          await askUntilGitHubIsReady(() => source.merge(pr.id, method, pr.headOid), {
+            giveUpAfter: 2 * 60_000,
+            signal: leaving,
+            onNotReady: () => showToast("GitHub isn't ready to merge yet. CarbonLayer will try again for up to 2 minutes."),
+          });
+        } catch (reason) {
+          // Stopped by leaving the page while GitHub was not ready: nothing merged, and nothing to say on another page.
+          if (!leaving?.aborted || reason !== leaving.reason) throw reason;
+          return;
+        }
+        showToast(`Merged #${pr.number}`);
+      },
+      'Could not merge',
+    );
   }
 
   /**
@@ -334,8 +364,9 @@ function PrView({
    * "Merge when ready" turned on or off, or its method changed: GitHub's auto-merge, as GitHub's merge box sets it. For a
    * PR of a GitHub-native stack whose repository GitHub refuses its stack auto-merge, CarbonLayer merges the stack when it
    * is ready instead (mergeStackWhenReady); turning that off cancels it, with nothing on GitHub to undo, and another
-   * method merges the same PRs with it. While GitHub finishes another stack operation, CarbonLayer asks it again with
-   * the switch on, saying so once, and the switch can be changed meanwhile: that, or leaving the page, stops it asking.
+   * method merges the same PRs with it. While GitHub refuses to turn it on as not ready yet (askUntilGitHubIsReady), as
+   * while it finishes another stack operation, CarbonLayer asks it again with the switch on, in a stack or out of one,
+   * saying so once, and the switch can be changed meanwhile: that, or leaving the page, stops it asking.
    */
   async function setMergeWhenReady(enabled: boolean, method: MergeMethod): Promise<boolean> {
     const before = autoMergeChange.current;
@@ -355,8 +386,16 @@ function PrView({
     const switching = enabled && pr.autoMerge !== null && pr.autoMerge.method !== method;
     setEdits((current) => ({ ...current, autoMerge: enabled ? method : false }));
     const change: { stop: AbortController; stopped: boolean; done?: Promise<boolean> } = { stop: new AbortController(), stopped: false };
-    // Settled once GitHub has said it is busy, so the switch can be changed again while CarbonLayer asks again.
+    // Settled once GitHub has said it is not ready yet, so the switch can be changed again while CarbonLayer asks again.
     const busy = Promise.withResolvers<boolean>();
+    const notReady = (refusal: string) => {
+      showToast(
+        NOT_READY_YET.stackBusy.test(refusal)
+          ? 'GitHub is finishing another stack operation. Merge when ready turns on as soon as it can.'
+          : "GitHub isn't ready to turn on Merge when ready yet. CarbonLayer will keep trying for a few minutes.",
+      );
+      busy.resolve(true);
+    };
     const done = mutate(
       STAGES_A_WRITE_CHANGES['pr.setAutoMerge'],
       async () => {
@@ -367,28 +406,27 @@ function PrView({
         // GitHub to turn off, and GitHub's own page never sends that.
         if (!enabled && before?.stopped) return;
         if (switching) await source.setAutoMerge(pr.id, false, method);
-        if (!enabled || pr.stack.source !== 'native') return source.setAutoMerge(pr.id, enabled, method);
-        // The open PRs from the bottom of the stack through this one, which GitHub's stack auto-merge would cover.
-        const merging = pr.stack.entries.slice(0, pr.stack.currentIndex + 1).filter((entry) => entry.state === 'OPEN');
-        const by = await mergeStackWhenReady(
-          pr.id,
-          { repo: pr.repo, number: pr.number, prs: merging.map(({ number, title }) => ({ number, title })), trunk: pr.stack.trunk, method, expectedHeadOid: pr.headOid },
-          source,
-          {
-            signal: change.stop.signal,
-            onBusy: () => {
-              showToast('GitHub is finishing another stack operation. Merge when ready turns on as soon as it can.');
-              busy.resolve(true);
-            },
-          },
-        ).catch((reason: unknown) => {
+        if (!enabled) return source.setAutoMerge(pr.id, false, method);
+        try {
+          if (pr.stack.source !== 'native') {
+            await askUntilGitHubIsReady(() => source.setAutoMerge(pr.id, true, method), { giveUpAfter: 3 * 60_000, signal: change.stop.signal, onNotReady: notReady });
+            return;
+          }
+          // The open PRs from the bottom of the stack through this one, which GitHub's stack auto-merge would cover.
+          const merging = pr.stack.entries.slice(0, pr.stack.currentIndex + 1).filter((entry) => entry.state === 'OPEN');
+          const by = await mergeStackWhenReady(
+            pr.id,
+            { repo: pr.repo, number: pr.number, prs: merging.map(({ number, title }) => ({ number, title })), trunk: pr.stack.trunk, method, expectedHeadOid: pr.headOid },
+            source,
+            { signal: change.stop.signal, onBusy: notReady },
+          );
+          // CarbonLayer's own shows from the merge the background keeps, not as GitHub's auto-merge.
+          if (by === 'carbonlayer') setEdits((current) => ({ ...current, autoMerge: null }));
+        } catch (reason) {
           // Stopped by the reader's next change, or by leaving the page: neither a failure nor anything to undo.
           if (!change.stop.signal.aborted) throw reason;
           change.stopped = true;
-          return null;
-        });
-        // CarbonLayer's own shows from the merge the background keeps, not as GitHub's auto-merge.
-        if (by === 'carbonlayer') setEdits((current) => ({ ...current, autoMerge: null }));
+        }
       },
       'Could not change Merge when ready',
       { undo: () => setEdits((current) => ({ ...current, autoMerge: null })) },
