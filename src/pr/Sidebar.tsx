@@ -179,8 +179,8 @@ function StatusCard({
   onRevert: () => Promise<boolean>;
   onReopen: () => Promise<boolean>;
   /**
-   * CarbonLayer's own "Merge when ready" for this PR's stack, armed where GitHub refused its stack auto-merge to the
-   * repository: under way, which shows the switch on, or stopped, which says why until it is dismissed.
+   * CarbonLayer's own "Merge when ready" for this PR, or its stack, armed where GitHub would not turn its auto-merge
+   * on: under way, which shows the switch on, or stopped, which says why until it is dismissed.
    */
   ownMergeWhenReady: StackMerge | null;
   onDropBackgroundMerge: (id: string) => Promise<boolean>;
@@ -193,6 +193,9 @@ function StatusCard({
   // picked here.
   const [picked, setPicked] = useState(mergeMethod);
   const armed = ownMergeWhenReady && isUnderWay(ownMergeWhenReady) ? ownMergeWhenReady : null;
+  // What CarbonLayer's own merges, as its line says it, and what it waits on.
+  const merging = ownMergeWhenReady && ownMergeWhenReady.prs.length > 1 ? 'this stack' : 'this pull request';
+  const waitsOn = armed && whatTheMergeWaitsOn(armed);
   const on = pr.autoMerge !== null || armed !== null;
   const method = armed?.method ?? pr.autoMerge?.method ?? picked;
   const methods = pr.allowedMergeMethods.length > 0 ? pr.allowedMergeMethods : (['SQUASH', 'MERGE', 'REBASE'] as const);
@@ -200,8 +203,6 @@ function StatusCard({
   const ending = pr.state === 'OPEN' ? undefined : pr.timeline.findLast((item) => item.kind === (pr.state === 'MERGED' ? 'merged' : 'closed'));
   const endedBy = ending && 'actor' in ending ? ending.actor : null;
   const endedAt = pr.mergedAt ?? (ending && 'createdAt' in ending ? ending.createdAt : null);
-  // GitHub's merge box will not turn auto-merge on while the stack's branches keep it from merging; the next step says why.
-  const stackBlocks = pr.stackSection !== null && pr.stackSection.kind !== 'rebase-optional';
   // In a GitHub-native stack, auto-merge also merges the open PRs below this one that are not queued already.
   const mergingWithIt = pr.stack.source === 'native' ? pr.stack.entries.slice(0, pr.stack.currentIndex).filter((entry) => entry.state === 'OPEN' && !entry.isInMergeQueue).length : 0;
   return (
@@ -285,15 +286,16 @@ function StatusCard({
           )}
         </>
       )}
-      {/* GitHub never allows auto-merge on a draft, and Graphite shows a draft no switch. */}
-      {pr.state === 'OPEN' && !pr.isDraft && (pr.viewerCanEnableAutoMerge || on) && (
+      {/* On every open PR, a draft too (Graphite shows a draft none), whatever GitHub's merge box says: turned on, it
+          is remembered, and where GitHub will not turn its auto-merge on CarbonLayer merges it when it is ready itself. */}
+      {pr.state === 'OPEN' && (
         <div className="side-switch-row">
-          <label className="side-switch" title={stackBlocks && !on ? 'Merging is blocked due to failing stack merge requirements' : undefined}>
+          <label className="side-switch">
             <input
               type="checkbox"
               role="switch"
               checked={on}
-              disabled={busy || (stackBlocks && !on)}
+              disabled={busy}
               onChange={async (event) => {
                 setBusy(true);
                 await onAutoMerge(event.target.checked, method);
@@ -335,11 +337,11 @@ function StatusCard({
       {pr.state === 'OPEN' && pr.autoMerge !== null && mergingWithIt === 0 && (
         <p className="pr-muted side-checks-empty">GitHub merges this pull request once its requirements are met</p>
       )}
-      {/* CarbonLayer's own, in place of GitHub's stack auto-merge: who merges the stack and why, and where it is. */}
+      {/* CarbonLayer's own, in place of GitHub's auto-merge: who merges it, and where it is or what it waits on. */}
       {armed && (
         <p className="pr-muted side-checks-empty side-merge-when-ready">
           {armed.step.kind === 'merging' ? 'Merging… ' : armed.step.kind === 'rebasing' ? 'Rebasing the stack… ' : ''}
-          CarbonLayer will merge this stack when it's ready, rebasing it only if GitHub says it must be: GitHub's stack auto-merge isn't available for this repository.
+          CarbonLayer will merge {merging} when it's ready.{waitsOn && ` ${waitsOn}`}
         </p>
       )}
       {armed?.trouble && (
@@ -348,7 +350,7 @@ function StatusCard({
         </p>
       )}
       {ownMergeWhenReady?.step.kind === 'stopped' && (
-        <StoppedMergeWhenReady reason={ownMergeWhenReady.step.reason} onDismiss={() => onDropBackgroundMerge(ownMergeWhenReady.id)} />
+        <StoppedMergeWhenReady merging={merging} reason={ownMergeWhenReady.step.reason} onDismiss={() => onDropBackgroundMerge(ownMergeWhenReady.id)} />
       )}
     </Card>
   );
@@ -811,11 +813,11 @@ function whereTheMergeIs(merge: StackMerge): { tone: 'attention' | 'danger' | 'd
 }
 
 /** CarbonLayer's own "Merge when ready" once it stopped: why, in GitHub's words where GitHub gave any, with Dismiss. */
-function StoppedMergeWhenReady({ reason, onDismiss }: { reason: string; onDismiss: () => Promise<boolean> }) {
+function StoppedMergeWhenReady({ merging, reason, onDismiss }: { merging: string; reason: string; onDismiss: () => Promise<boolean> }) {
   const [busy, setBusy] = useState(false);
   return (
     <div className="side-merge-when-ready-stopped" role="status">
-      <span>CarbonLayer stopped merging this stack when ready: {reason}</span>
+      <span>CarbonLayer stopped merging {merging} when ready: {reason}</span>
       <Button
         variant="ghost"
         size="sm"
@@ -829,4 +831,26 @@ function StoppedMergeWhenReady({ reason, onDismiss }: { reason: string; onDismis
       </Button>
     </div>
   );
+}
+
+/**
+ * What CarbonLayer's own "Merge when ready" waits on, as its line says it: the checks, a draft to be marked ready for
+ * review, conflicts (in GitHub's words) or GitHub's verdict on a PR; nothing before its first look, or while it is not
+ * waiting.
+ */
+function whatTheMergeWaitsOn(merge: StackMerge): string | null {
+  const { step } = merge;
+  if (step.kind !== 'waiting' || step.for === null) return null;
+  const waiting = step.for;
+  switch (waiting.kind) {
+    case 'checks':
+      return waiting.required > 0 ? `Waiting for checks · ${waiting.requiredPassed} of ${waiting.required} required passed.` : `Waiting for checks · ${waiting.optionalRunning} running.`;
+    case 'github':
+      if (waiting.status === 'DRAFT') return `Waiting for #${waiting.number} to be marked ready for review.`;
+      return `Waiting for GitHub to say #${waiting.number} can merge${waiting.status ? ` (${waiting.status})` : ''}.`;
+    case 'conflicts':
+      return `${waiting.reason}.`;
+    case 'stack-rebase':
+      return 'Some branches in this stack have diverged and must be rebased.';
+  }
 }

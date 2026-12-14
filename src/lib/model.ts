@@ -618,8 +618,8 @@ export type SavedReply = z.infer<typeof savedReplySchema>;
  * the merge merges, bottom first, its state, head commit, checks (and which are required), and GitHub's verdict on
  * merging it with the open PRs below it, its own `stack_mergeability` (`status`, its effectiveEntryStatus: READY when it
  * can; `mergeState`, its merge requirements' state: MERGEABLE, MERGEABLE_IF_STATUSES_PASS, …; each null where GitHub
- * gave none); and what the merge box of the PR the stack merges from says of it: its merge status and the section about the
- * stack's branches.
+ * gave none; for a PR in no native stack, merged alone, its merge box's instead; DRAFT for a draft); and what the merge
+ * box of the PR the stack merges from says of it: its merge status and the section about the stack's branches.
  */
 export const stackReadinessSchema = z.object({
   mergeStatus: mergeStatusSchema,

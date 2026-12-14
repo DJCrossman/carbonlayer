@@ -324,9 +324,9 @@ const RPC_SCHEMAS = {
   /** Follows GitHub's rebase of the PR's native stack for up to 45 s more, as `pr.rebaseStack` does once it has sent it. */
   'pr.followStackRebase': { args: z.object({ prId: z.string() }), result: z.object({ complete: z.boolean() }) },
   /**
-   * What merging the PR's native stack in the background waits on (src/lib/stack-merges.ts), for `prs`, the PRs it merges,
-   * bottom first and this one last: the PR page's own readers of each one's state, head, checks and GitHub's verdict on
-   * merging it with those below it, and of what this PR's merge box says of the stack's branches.
+   * What merging the PR's native stack, or the PR alone, in the background waits on (src/lib/stack-merges.ts), for `prs`,
+   * the PRs it merges, bottom first and this one last: the PR page's own readers of each one's state, head, checks and
+   * GitHub's verdict on merging it with those below it, and of what this PR's merge box says of the stack's branches.
    */
   'pr.fetchStackReadiness': { args: z.extend(prPageRequest, { prs: z.array(z.number()) }), result: stackReadinessSchema },
   /** The merge commit GitHub's merge box proposes for merging the PR this way: what its own commit message editor starts with. */

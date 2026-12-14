@@ -6,7 +6,7 @@ import {
   advanceStackMerge,
   askUntilGitHubIsReady,
   isUnderWay,
-  mergeStackWhenReady,
+  mergeWhenReady,
   stackMergeMessage,
   stackMergesSchema,
   whatTheStackWaitsFor,
@@ -126,10 +126,18 @@ describe('whatTheStackWaitsFor', () => {
       expect(waitsFor({ ...stack(), stackSection: { kind: 'rebase-optional', baseRefName: 'main', viewerCanRebase: true } }, whenReady)).toEqual({ kind: 'merge' });
     });
 
-    it('stops on a closed PR and on conflicts, in GitHub\'s words', () => {
+    it('stops on a closed PR', () => {
       expect(waitsFor({ ...stack(), prs: stack().prs.map((pr) => (pr.number === 41 ? { ...pr, state: 'CLOSED' } : pr)) }, whenReady)).toEqual({ kind: 'stop', reason: '#41 was closed meanwhile.' });
-      expect(waitsFor({ ...stack(), stackSection: { kind: 'conflicts', baseRefName: 'main', viewerCanRebase: false } }, whenReady)).toEqual({ kind: 'stop', reason: 'This stack has conflicts that must be resolved' });
-      expect(waitsFor({ ...stack(), mergeStatus: 'DIRTY' }, whenReady)).toEqual({ kind: 'stop', reason: 'This branch has conflicts that must be resolved' });
+    });
+
+    it("waits on conflicts, the stack's or the branch's, in GitHub's words, as their author may resolve them", () => {
+      expect(waitsFor({ ...stack(), stackSection: { kind: 'conflicts', baseRefName: 'main', viewerCanRebase: false } }, whenReady)).toEqual({ kind: 'conflicts', reason: 'This stack has conflicts that must be resolved' });
+      expect(waitsFor({ ...stack(), stackSection: { kind: 'current-conflicts', baseRefName: 'main', viewerCanRebase: false } }, whenReady)).toEqual({ kind: 'conflicts', reason: 'This branch has conflicts that must be resolved' });
+      expect(waitsFor({ ...stack(), mergeStatus: 'DIRTY' }, whenReady)).toEqual({ kind: 'conflicts', reason: 'This branch has conflicts that must be resolved' });
+    });
+
+    it('waits for a draft to be marked ready for review, ahead of its checks', () => {
+      expect(waitsFor(stack({ 42: [check('build', 'PENDING'), check('test', 'PENDING')] }, { 42: { status: 'DRAFT', mergeState: null } }), whenReady)).toEqual({ kind: 'github', number: 42, status: 'DRAFT' });
     });
 
     it('merges the PRs still open, whichever merged meanwhile', () => {
@@ -465,12 +473,10 @@ describe('advanceStackMerge', () => {
       expect(await advanceStackMerge(rebasing, lost, START)).toEqual({ ...rebasing, trouble: 'The github.com tab went away before GitHub answered pr.rebaseStack', step: { kind: 'rebasing', sent: true } });
     });
 
-    it('stops on a closed PR, conflicts and a merge GitHub refused, in its words', async () => {
+    it('stops on a closed PR and a merge GitHub refused, in its words', async () => {
       const waiting = merge({ whenReady: true, rebaseFirst: false, step: { kind: 'waiting', for: null } });
       const closed = gitHub({ 'pr.fetchStackReadiness': () => ({ ...stack(), prs: stack().prs.map((pr) => (pr.number === 41 ? { ...pr, state: 'CLOSED' } : pr)) }) });
       expect((await advanceStackMerge(waiting, closed, START)).step).toEqual({ kind: 'stopped', reason: '#41 was closed meanwhile.' });
-      const conflicted = gitHub({ 'pr.fetchStackReadiness': () => ({ ...stack(), stackSection: { kind: 'conflicts', baseRefName: 'main', viewerCanRebase: false } }) });
-      expect((await advanceStackMerge(waiting, conflicted, START)).step).toEqual({ kind: 'stopped', reason: 'This stack has conflicts that must be resolved' });
       const refused = gitHub({
         'pr.fetchHeader': () => header(),
         'pr.merge': () => {
@@ -479,6 +485,62 @@ describe('advanceStackMerge', () => {
       });
       const merging = merge({ whenReady: true, rebaseFirst: false, heads: { '41': 'h41', '42': 'h42' }, step: { kind: 'merging', sentAt: null } });
       expect((await advanceStackMerge(merging, refused, START)).step).toEqual({ kind: 'stopped', reason: 'Pull request is not mergeable' });
+    });
+
+    it("keeps waiting through conflicts, in GitHub's words, and merges once they are resolved", async () => {
+      let readiness: StackReadiness = { ...stack(), stackSection: { kind: 'conflicts', baseRefName: 'main', viewerCanRebase: false } };
+      const github = gitHub({ 'pr.fetchStackReadiness': () => readiness });
+      const waiting = await advanceStackMerge(merge({ whenReady: true, rebaseFirst: false, step: { kind: 'waiting', for: null } }), github, START + 7 * 24 * HOUR);
+      expect(waiting.step).toMatchObject({ kind: 'waiting', for: { kind: 'conflicts', reason: 'This stack has conflicts that must be resolved' } });
+      readiness = stack();
+      expect((await advanceStackMerge(waiting, github, START + 7 * 24 * HOUR + 30_000)).step).toEqual({ kind: 'merging', sentAt: null });
+    });
+
+    it('waits for a draft to be marked ready for review, then merges it', async () => {
+      let readiness: StackReadiness = stack({}, { 42: { status: 'DRAFT', mergeState: null } });
+      let state: PrStages['header']['state'] = 'OPEN';
+      const github = gitHub({
+        'pr.fetchStackReadiness': () => readiness,
+        'pr.fetchHeader': () => header({ state }),
+        'pr.merge': () => {
+          state = 'MERGED';
+        },
+      });
+      const draft = await advanceStackMerge(merge({ whenReady: true, rebaseFirst: false }), github, START);
+      expect(draft.step).toMatchObject({ kind: 'waiting', for: { kind: 'github', number: 42, status: 'DRAFT' } });
+      readiness = stack();
+      const ready = await advanceStackMerge(draft, github, START + 30_000);
+      expect(ready.step).toEqual({ kind: 'merging', sentAt: null });
+      expect((await advanceStackMerge(ready, github, START + 30_000)).step).toEqual({ kind: 'merged' });
+    });
+
+    it('merges a PR alone through `pr.merge` once its checks pass and GitHub says it can merge', async () => {
+      const alone = (checks: CheckRunSummary[], status: string): StackReadiness => ({
+        mergeStatus: status === 'READY' ? 'CLEAN' : 'BLOCKED',
+        stackSection: null,
+        prs: [{ number: 50, state: 'OPEN', headOid: 'h50', ci: { state: 'SUCCESS', checks, counts: { success: checks.length, failure: 0, pending: 0, other: 0 } }, requiredCheckNames: ['build'], verdict: { status, mergeState: null } }],
+      });
+      let readiness = alone([check('build', 'PENDING')], 'BLOCKED');
+      let state: PrStages['header']['state'] = 'OPEN';
+      const github = gitHub({
+        'pr.fetchStackReadiness': () => readiness,
+        'pr.fetchHeader': () => header({ id: 'PR_50', number: 50, state, headOid: 'h50', nativeStack: null, stackSource: 'none' }),
+        'pr.merge': () => {
+          state = 'MERGED';
+        },
+      });
+      const armed = merge({ number: 50, prs: [{ number: 50, title: 'Fix the receipt footer' }], expectedHeadOid: 'h50', whenReady: true, rebaseFirst: false });
+      const waiting = await advanceStackMerge(armed, github, START);
+      expect(waiting.step).toMatchObject({ kind: 'waiting', for: { kind: 'checks', requiredPassed: 0, required: 1, optionalRunning: 0 } });
+      readiness = alone([check('build', 'SUCCESS')], 'READY');
+      const ready = await advanceStackMerge(waiting, github, START + 30_000);
+      expect(ready.step).toEqual({ kind: 'merging', sentAt: null });
+      expect((await advanceStackMerge(ready, github, START + 30_000)).step).toEqual({ kind: 'merged' });
+      expect(github.asked.filter(([method]) => method !== 'pr.fetchHeader')).toEqual([
+        ['pr.fetchStackReadiness', { repo: REPO, number: 50, prs: [50] }],
+        ['pr.fetchStackReadiness', { repo: REPO, number: 50, prs: [50] }],
+        ['pr.merge', { prId: 'PR_50', method: 'SQUASH', expectedHeadOid: 'h50' }],
+      ]);
     });
 
     it('looks at the stack again when a merge was refused because its PR was pushed to after it looked', async () => {
@@ -551,7 +613,7 @@ describe('advanceStackMerge', () => {
   });
 });
 
-describe('mergeStackWhenReady', () => {
+describe('mergeWhenReady', () => {
   const STACK = { repo: REPO, number: 42, prs: merge().prs, trunk: 'main', method: 'MERGE', expectedHeadOid: 'h42' } as const;
   // GitHub's refusal while it finishes another stack operation, in its words on offstreetparking/core, 2026-11-25.
   const BUSY = 'Another stack operation is in progress. Please try again.';
@@ -577,7 +639,7 @@ describe('mergeStackWhenReady', () => {
 
   it("leaves the stack to GitHub's auto-merge once GitHub accepts it", async () => {
     const page = source(async () => {});
-    expect(await mergeStackWhenReady('PR_42', STACK, page)).toBe('github');
+    expect(await mergeWhenReady('PR_42', STACK, page)).toBe('github');
     expect(page.asked).toEqual([['PR_42', true, 'MERGE']]);
     expect(page.started).toEqual([]);
   });
@@ -587,17 +649,43 @@ describe('mergeStackWhenReady', () => {
       const page = source(async () => {
         throw new Error(refusal);
       });
-      expect(await mergeStackWhenReady('PR_42', STACK, page)).toBe('carbonlayer');
+      expect(await mergeWhenReady('PR_42', STACK, page)).toBe('carbonlayer');
       expect(page.started).toEqual([{ ...STACK, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true }]);
     }
   });
 
-  it('passes any other refusal on, starting nothing', async () => {
-    const page = source(async () => {
+  // GitHub's refusals in its words, other than those that say it is not ready yet (docs/research/github-web-mutations.md,
+  // item 4, "Refusals").
+  it.each(['Pull request is in clean status', 'Pull request is not in the correct state to enable auto-merge', 'Pull Request is not mergeable'])(
+    'merges it itself when ready wherever GitHub will not turn auto-merge on, whatever it answers: %s',
+    async (refusal) => {
+      const page = source(async () => {
+        throw new Error(refusal);
+      });
+      expect(await mergeWhenReady('PR_42', STACK, page)).toBe('carbonlayer');
+      expect(page.asked).toEqual([['PR_42', true, 'MERGE']]);
+      expect(page.started).toEqual([{ ...STACK, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true }]);
+    },
+  );
+
+  it("merges a PR alone itself, into its base, where GitHub's auto-merge refuses it, and leaves it to GitHub where GitHub takes it", async () => {
+    const ALONE: Pick<StackMergeRequest, 'repo' | 'number' | 'prs' | 'trunk' | 'method' | 'expectedHeadOid'> = {
+      repo: REPO,
+      number: 50,
+      prs: [{ number: 50, title: 'Fix the receipt footer' }],
+      trunk: 'main',
+      method: 'SQUASH',
+      expectedHeadOid: 'h50',
+    };
+    const refused = source(async () => {
       throw new Error('Pull request is in clean status');
     });
-    await expect(mergeStackWhenReady('PR_42', STACK, page)).rejects.toThrow('Pull request is in clean status');
-    expect(page.started).toEqual([]);
+    expect(await mergeWhenReady('PR_50', ALONE, refused)).toBe('carbonlayer');
+    expect(refused.started).toEqual([{ ...ALONE, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true }]);
+    const taken = source(async () => {});
+    expect(await mergeWhenReady('PR_50', ALONE, taken)).toBe('github');
+    expect(taken.asked).toEqual([['PR_50', true, 'SQUASH']]);
+    expect(taken.started).toEqual([]);
   });
 
   it('asks again while GitHub finishes another stack operation, 2 s later, then 1.5 times as long after, saying so once, and leaves the stack to GitHub once it accepts', async () => {
@@ -606,7 +694,7 @@ describe('mergeStackWhenReady', () => {
       if (page.asked.length <= 2) throw new Error(BUSY);
     });
     const onBusy = vi.fn();
-    const turningOn = mergeStackWhenReady('PR_42', STACK, page, { onBusy });
+    const turningOn = mergeWhenReady('PR_42', STACK, page, { onBusy });
     await vi.advanceTimersByTimeAsync(1_999);
     expect(page.asked).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(3_001);
@@ -627,26 +715,27 @@ describe('mergeStackWhenReady', () => {
       if (page.asked.length === 1) throw new Error(baseMoved);
     });
     const onBusy = vi.fn();
-    const turningOn = mergeStackWhenReady('PR_42', STACK, page, { onBusy });
+    const turningOn = mergeWhenReady('PR_42', STACK, page, { onBusy });
     await vi.advanceTimersByTimeAsync(2_000);
     await expect(turningOn).resolves.toBe('github');
     expect(page.asked).toHaveLength(2);
     expect(onBusy.mock.calls).toEqual([[baseMoved]]);
   });
 
-  it("gives the page GitHub's refusal once GitHub has been busy with another stack operation for 3 minutes, asking every 15 s at most until then", async () => {
+  it('merges the stack itself once GitHub has been busy with another stack operation for 3 minutes, asking every 15 s at most until then', async () => {
     vi.useFakeTimers();
     const page = source(async () => {
       throw new Error(BUSY);
     });
-    const refused = expect(mergeStackWhenReady('PR_42', STACK, page)).rejects.toThrow(BUSY);
+    const turningOn = mergeWhenReady('PR_42', STACK, page);
     // Asked at 0, 2, 5, 9.5, 16.25 and 26.375 s, then every 15 s: the 16th at 176.375 s.
     await vi.advanceTimersByTimeAsync(3 * 60_000);
     expect(page.asked).toHaveLength(16);
-    await vi.advanceTimersByTimeAsync(15_000);
-    await refused;
-    expect(page.asked).toHaveLength(17);
     expect(page.started).toEqual([]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await expect(turningOn).resolves.toBe('carbonlayer');
+    expect(page.asked).toHaveLength(17);
+    expect(page.started).toEqual([{ ...STACK, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true }]);
   });
 
   it('merges the stack itself where GitHub, done with another stack operation, then says the repository has no stack auto-merge', async () => {
@@ -654,7 +743,7 @@ describe('mergeStackWhenReady', () => {
     const page = source(async () => {
       throw new Error(page.asked.length === 1 ? BUSY : 'Stack auto-merge is not enabled.');
     });
-    const turningOn = mergeStackWhenReady('PR_42', STACK, page);
+    const turningOn = mergeWhenReady('PR_42', STACK, page);
     await vi.advanceTimersByTimeAsync(2_000);
     await expect(turningOn).resolves.toBe('carbonlayer');
     expect(page.asked).toHaveLength(2);
@@ -667,7 +756,7 @@ describe('mergeStackWhenReady', () => {
       throw new Error(BUSY);
     });
     const stop = new AbortController();
-    const turningOn = mergeStackWhenReady('PR_42', STACK, page, { signal: stop.signal });
+    const turningOn = mergeWhenReady('PR_42', STACK, page, { signal: stop.signal });
     await vi.advanceTimersByTimeAsync(1_000);
     const reason = new Error('Turned off');
     stop.abort(reason);
@@ -753,6 +842,7 @@ describe('what the page and the background send each other and keep', () => {
     const kept = [
       merge({ step: { kind: 'waiting', for: { kind: 'github', number: 41, status: 'NOT_READY' } } }),
       merge({ whenReady: true, step: { kind: 'waiting', for: { kind: 'stack-rebase' }, lookedAt: START, unchangedSince: START } }),
+      merge({ whenReady: true, step: { kind: 'waiting', for: { kind: 'conflicts', reason: 'This stack has conflicts that must be resolved' }, lookedAt: START, unchangedSince: START } }),
     ];
     expect(stackMergesSchema.parse(JSON.parse(JSON.stringify(kept)))).toEqual(kept);
     expect(stackMergesSchema.safeParse([{ ...merge(), step: { kind: 'paused' } }]).success).toBe(false);

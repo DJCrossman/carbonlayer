@@ -3,8 +3,8 @@
 // copy the sections, stores them where the import dialog looks (`graphiteImport` in storage.local), then closes the
 // Graphite tab and returns to the one that asked. Which tab is copying lives in storage.session: the worker may stop
 // while Graphite loads, and a browser restart should forget it.
-// It also runs the stack merges the merge dialog starts, and those "Merge when ready" arms where GitHub has no stack
-// auto-merge for the repository (src/lib/stack-merges.ts), so they carry on when their PR's tab closes: kept in
+// It also runs the stack merges the merge dialog starts, and those "Merge when ready" arms where GitHub will not turn
+// its own auto-merge on (src/lib/stack-merges.ts), so they carry on when their PR's tab closes: kept in
 // storage.local, moved on every 30 s by an alarm, each step asking GitHub through a github.com tab's content script, in a
 // tab of its own (opened in the background, closed once the merge ends, or after each look of a merge waiting to merge
 // when ready) when no other is open.

@@ -26,7 +26,7 @@ CSP. The content script is a thin bridge.
 | `github.content.ts` | Content script on `github.com/*`, run at `document_start`. Recognises the inbox (the homepage `/`, only when `<meta name="user-login">` names a signed-in user: signed out, `/` is GitHub's marketing page and stays untouched, so at `document_start` the script waits for that tag, or for `<body>`, before hiding anything) and PR (`/:owner/:repo/pull/:n`, plus `/files`, `/changes`, `/commits`, `/checks`) routes (`src/app/routes.ts`). On a handled route it reads the settings, then hides GitHub's `main` with a `<style>` on `<html>` before the page paints, and mounts the iframe (`app.html?theme=<theme>#<route>`) on `<html>` too, below GitHub's header, so Turbo's `<body>` swaps leave both in place and a soft navigation moves the loaded app with `gg:route` instead of reloading it. The frame opens in the theme the app will show (the options' theme, else GitHub's), which `app-theme.ts` puts on before the first paint: the app's light default would otherwise show while its code loads, a white flash on GitHub's dark theme. It forwards theme, keydown, the window's focus and who is signed in (`gg:viewer`, answering the app's `gg:ready` with `<meta name="user-login">` once the parser has reached it) to the iframe, performs top-level navigations the iframe asks for (`src/app/bridge.ts`), answers the iframe's RPC requests with `handleRpc` from `src/lib/github-web/` (session fetches), and re-routes on every same-document navigation (the Navigation API's `navigate` event; `wxt:locationchange` where there is none). A page the app asks for that it shows in this tab moves the tab inside the app instead of loading (below, "Moving between pages"). `?gh=1` leaves GitHub untouched for one visit. The `inboxEnabled` / `prEnabled` settings leave it untouched until switched back. On every handled route the script adds a "GitHub \| CarbonLayer" switch (`role="group"`, two `aria-pressed` buttons, plain DOM, GitHub's colour variables) to GitHub's header, just before the + / notifications cluster (`[data-testid="top-bar-actions"]` in the signed-in global nav, `.AppHeader-actions` on older headers; signed out, the marketing header's search-and-sign-in cluster; failing those, the header's end). A click switches this tab at once (GitHub's view loads the URL afresh when the app moved the tab since the page loaded, as GitHub's page below it is another URL's) and keeps that choice in the tab's `sessionStorage` for as long as the tab lives, and saves it as the default for tabs opened later; other open tabs keep their page until they load again. The popup's switches do the same for the tab in view: they save the default and send that tab's content script a `gg:choose` runtime message. GitHub's headers are server-rendered React partials, and a node inserted among their children before hydration makes React render the header again without it, so the switch lives in an open shadow root on that cluster beside a `<slot>` for GitHub's own children; it is placed once the header is parsed and again after a Turbo `<body>` swap or a React re-render. |
 | `app-theme.ts` | `app.html`'s first script, a blocking one in its `<head>`: sets `<html data-theme>` from `?theme=` (`themeOpenedIn` in `src/app/frame-theme.ts`, which imports nothing, so the script stays a few hundred bytes) before the page is parsed or painted, and `app/main.tsx` keeps that theme until it has GitHub's (`gg:theme`) and the options' own. A file of its own (WXT unlisted script), since the extension's CSP blocks inline scripts. |
 | `app/` | The React app (`entrypoints/app/main.tsx`): hash router → `InboxPage` (`src/inbox/`) or `PrPage` (`src/pr/`), inside the page's TanStack Query cache (`PageQueries`, below), which a move to another page (`gg:route`) keeps; another page or PR opens at its top. Data comes through a `DataSource` (`src/app/data-source.ts`): the RPC-backed one in the extension, a fixture-backed one when opened with `?fixtures=1` (the dev harness). Listed in `web_accessible_resources` for `https://github.com/*`. |
-| `background.ts` | Brokers the one-click copy from Graphite: opens `app.graphite.com` next to the inbox's tab, remembers both tabs in `storage.session`, stores the copied sections under `graphiteImport` in `storage.local`, then closes the Graphite tab and re-activates the inbox. And runs the stack merges the merge dialog starts, and those "Merge when ready" arms where GitHub has no stack auto-merge for the repository (below, "Merging a GitHub-native stack"). |
+| `background.ts` | Brokers the one-click copy from Graphite: opens `app.graphite.com` next to the inbox's tab, remembers both tabs in `storage.session`, stores the copied sections under `graphiteImport` in `storage.local`, then closes the Graphite tab and re-activates the inbox. And runs the stack merges the merge dialog starts, and those "Merge when ready" arms where GitHub will not turn its own auto-merge on (below, "Merging a GitHub-native stack"). |
 | `graphite.content.ts` / `graphite-sections.content.ts` | On `app.graphite.com`, only in the tab the background opened: the isolated script asks the page-world script (`world: 'MAIN'`) for the inbox's sections; that one waits for the inbox to render, walks React's internal state above a sidebar item to the inbox `snapshot` (`inboxSnapshotOf` in `src/lib/graphite.ts`, which reads each fiber's props by zod schemas) and posts the sections, the inbox's repositories and the signed-in login back, the copy read as `graphiteInboxSnapshot` (every section named, the rest as Graphite holds it) at each hop: the page world, the isolated script and the background. A snapshot of another shape is reported, saying what differs, rather than copied. A banner in the tab reports the result. |
 | `options/` | Options page: the inbox's organization, its repositories and views editor, merge method, diff layout, theme, on/off switches. |
 | `popup/` | Toolbar popup: on/off toggles, links to inbox and options. |
@@ -545,61 +545,74 @@ passed", "Waiting for GitHub · #41", "Merging…"), with Cancel, which forgets 
 merge that stopped says why, with Dismiss. Once it has rebased, the page loads again what a rebase changes; once merged,
 what a merge changes, with a toast "Merged N PRs"; the merge is then forgotten. Starting a merge of PRs another merge
 under way has asks first ("Start over"), and replaces it. The fixtures' data source stands in for the worker with a
-merge that merges a moment later (one merging when ready waits until it is dropped). "Merge when ready" on a PR of a
-native stack turns auto-merge on the way GitHub's stack does, `enqueue_stack` with `AUTO_MERGE` (`pr.setAutoMerge`), for
-it and the open PRs below it that are not queued, and while it is on the status card says so in GitHub's words; it goes
-off with `disable_auto_merge`, as for a PR alone. While GitHub finishes another stack operation it refuses that request
-("Another stack operation is in progress. Please try again.", seen right after a merge below and a restack, not for
-running checks), and so any request GitHub refuses as not ready yet (`isGitHubNotReadyYet`), a PR alone's
-`enable_auto_merge` too: CarbonLayer asks again (`askUntilGitHubIsReady`), 2 s later and then each time 1.5 times as
-long after, up to 15 s, for 3 minutes before it shows GitHub's refusal as any other, with the switch on and a toast
-saying so once ("GitHub isn't ready to turn on Merge when ready yet" for a refusal other than another stack
-operation's); turning the switch off, another method or leaving the page stops it asking, and that change goes once a
-request still on its way has its answer (turning it off sends nothing where GitHub never took the "on"). While it is on,
-the stack card's row for each PR it covers reads Graphite's "will merge when ready" after its age: the PRs the viewed
-PR's merge box marks (each STACK entry's `pull.isInAutoMergeRange`, `autoMergeRange` in `mergeState`), which the page
-puts on the stack's entries (`StackEntry.willMergeWhenReady`), so they follow the switch as the merge box reloads.
+merge that merges a moment later (one merging when ready waits until it is dropped). "Merge when ready" shows on every
+open PR, a draft too (Graphite shows a draft none), whatever GitHub's merge box says, and is never disabled but while a
+change is on its way. On a PR of a native stack it turns auto-merge on the way GitHub's stack does, `enqueue_stack` with
+`AUTO_MERGE` (`pr.setAutoMerge`), for it and the open PRs below it that are not queued, and while it is on the status
+card says so in GitHub's words; it goes off with `disable_auto_merge`, as for a PR alone. While GitHub finishes another
+stack operation it refuses that request ("Another stack operation is in progress. Please try again.", seen right after a
+merge below and a restack, not for running checks), and so any request GitHub refuses as not ready yet
+(`isGitHubNotReadyYet`), a PR alone's `enable_auto_merge` too: CarbonLayer asks again (`askUntilGitHubIsReady`), 2 s
+later and then each time 1.5 times as long after, up to 15 s, for 3 minutes before it merges the PR when ready itself
+(below), with the switch on and a toast saying so once ("GitHub isn't ready to turn on Merge when ready yet" for a
+refusal other than another stack operation's); turning the switch off, another method or leaving the page stops it
+asking, and that change goes once a request still on its way has its answer (turning it off sends nothing where GitHub
+never took the "on"). While it is on, the stack card's row for each PR it covers reads Graphite's "will merge when
+ready" after its age: the PRs the viewed PR's merge box marks (each STACK entry's `pull.isInAutoMergeRange`,
+`autoMergeRange` in `mergeState`), which the page puts on the stack's entries (`StackEntry.willMergeWhenReady`), so they
+follow the switch as the merge box reloads.
 
-Where GitHub refuses its stack auto-merge to the repository, in its words "Stack auto-merge is not enabled." (matched
-whatever the case; any other refusal is a toast, as ever), CarbonLayer merges the stack when it is ready itself
-(`mergeStackWhenReady` in `src/lib/stack-merges.ts`): a stack merge as above of the open PRs from the bottom through
-this one, from this one, marked `whenReady`, which the same background runner moves on by other rules. It goes by
-GitHub's own merge rules and has no time cap, and it also waits for every optional check to finish (one that fails does
-not hold it, as on GitHub; a stack's optional CodeQL run had still been going when one merged). On a head new since it
-last looked (a push, or its own rebase) it waits, too, for the checks the head before had to show up, since a pipeline
-GitHub starts through a webhook reports a moment later: for 10 minutes at most, as a workflow that skips the new head
-never does (`headChecks` on the merge, `notStarted` in `whatTheStackWaitsFor`). A PR alone keeps GitHub's auto-merge,
-which waits for required checks only. It waits through failing checks, missing reviews and new commits (it merges the
-heads it saw last, and a merge `pr.merge` refuses because the PR was pushed to since sends it back to looking), and PRs
-merged meanwhile are left out. It rebases the stack itself, with GitHub's Rebase stack as above, only when GitHub says
-it must be rebased, as it could never merge otherwise; a stack only behind its base merges as it is, as from the dialog
-unticked. Then it waits again for the new heads, and once nothing stands in the way it sends `pr.merge` with the
-switch's method and the commit GitHub proposes then, and follows it as above. Only a closed PR, conflicts (in GitHub's
-words), and a rebase or merge GitHub refused or stopped (in its words, a rebase stopped on conflicts among them) stop
-it. Since it may wait for days, it looks at the stack again after a quarter of the time the stack has waited for the
-same thing at the same heads, from every 30 s (checks that just started) up to every 5 minutes (a review that comes
-after a day merges within 5 minutes), and a tab the worker opens to ask GitHub closes after each look, so an idle stack
-keeps none open; none comes to the front. While it is under way the switch is on, with "CarbonLayer will merge this
-stack when it's ready, rebasing it only if GitHub says it must be: GitHub's stack auto-merge isn't available for this
-repository." under it in place of GitHub's sentence (led by "Rebasing the stack…" while it rebases and "Merging…" while
-it merges), the rows of the open PRs it merges read "will merge when ready", and the next step shows as ever; the page
-of every PR it merges shows the same, read from `storage.local`. The switch turned off cancels it (nothing on GitHub to
-undo), another method merges the same PRs with it, and once it stopped the switch is off and the status card says why,
-with Dismiss. A PR alone, and a stack only Graphite's comment lists or only its branches make, keep GitHub's
-`enable_auto_merge`.
+Where GitHub will not turn its auto-merge on, whatever it answers (a draft; a PR that can merge now, "Pull request is in
+clean status"; the stack's branches; a PR below not ready; "Stack auto-merge is not enabled."; GitHub still not ready
+after those 3 minutes), CarbonLayer merges the PR when it is ready itself (`mergeWhenReady` in
+`src/lib/stack-merges.ts`), so the switch stays on whatever state the PR and its stack are in: it is remembered, which
+does not mean it will merge. None of the refusals in `docs/research/github-web-mutations.md` (item 4, "Refusals") says
+the viewer may not merge at all, and what GitHub answers such a viewer is UNVERIFIED: armed for one, CarbonLayer's merge
+stops at its merge, in GitHub's words. It is a stack merge as above, marked `whenReady`, which the same background
+runner moves on by other rules: of the open PRs from the bottom of a native stack through this one, from this one, or of
+a PR alone, into its own base (one in no stack, or in a stack only Graphite's comment lists or only its branches make,
+which merges a PR at a time), which `pr.merge` merges with `page_data/merge` as the Merge button does. For a PR in no
+native stack `pr.fetchStackReadiness` reads GitHub's verdict from its merge box (READY for CLEAN, HAS_HOOKS or UNSTABLE,
+else the box's status), as `stack_mergeability` is not known to answer for one; a draft reads DRAFT, in a stack or not.
+It goes by GitHub's own merge rules and has no time cap, and it also waits for every optional check to finish (one that
+fails does not hold it, as on GitHub; a stack's optional CodeQL run had still been going when one merged). On a head new
+since it last looked (a push, or its own rebase) it waits, too, for the checks the head before had to show up, since a
+pipeline GitHub starts through a webhook reports a moment later: for 10 minutes at most, as a workflow that skips the
+new head never does (`headChecks` on the merge, `notStarted` in `whatTheStackWaitsFor`). It waits through failing
+checks, missing reviews, a draft (until it is marked ready for review, ahead of its checks, as many workflows skip a
+draft), conflicts of the branch or of the stack (in GitHub's words, until they are resolved) and new commits (it merges
+the heads it saw last, and a merge `pr.merge` refuses because the PR was pushed to since sends it back to looking), and
+PRs merged meanwhile are left out. It rebases the stack itself, with GitHub's Rebase stack as above, only when GitHub
+says it must be rebased, as it could never merge otherwise; a stack only behind its base merges as it is, as from the
+dialog unticked. Then it waits again for the new heads, and once nothing stands in the way it sends `pr.merge` with the
+switch's method and the commit GitHub proposes then, and follows it as above. Only a closed PR, and a rebase or merge
+GitHub refused or stopped (in its words, a rebase stopped on conflicts among them), stop it. Since it may wait for days,
+it looks at the stack again after a quarter of the time the stack has waited for the same thing at the same heads, from
+every 30 s (checks that just started) up to every 5 minutes (a review that comes after a day merges within 5 minutes),
+and a tab the worker opens to ask GitHub closes after each look, so an idle stack keeps none open; none comes to the
+front. While it is under way the switch is on, with one line under it in place of GitHub's sentence: "CarbonLayer will
+merge this stack when it's ready." ("this pull request" for one PR), then what it waits on ("Waiting for checks · 3 of 4
+required passed.", "Waiting for #43 to be marked ready for review.", "This stack has conflicts that must be resolved.",
+"Waiting for GitHub to say #41 can merge (NOT_READY)."), led by "Rebasing the stack…" while it rebases and "Merging…"
+while it merges; the rows of the open PRs it merges read "will merge when ready", and the next step shows as ever; the
+page of every PR it merges shows the same, read from `storage.local`, and once merged the page says "Merged #50" for one
+PR, "Merged N PRs" for more. The switch turned off cancels it (nothing on GitHub to undo), another method merges the
+same PRs with it, and once it stopped the switch is off and the status card says why, with Dismiss. A PR alone, and a
+stack only Graphite's comment lists or only its branches make, ask GitHub's `enable_auto_merge` first, as a native stack
+asks its stack auto-merge.
 
 A native stack's branches: GitHub's merge box shows one section about them, the first that applies (module `MDN` in its
 bundle), which the merge box stage reads (`stackSection` in `mergeState`, `src/lib/github-web/merge-box.ts`, from the
 STACK condition's entries and `pullRequest.anyStackBranchOutdated`): this PR's conflicts, conflicts in the stack up to it,
 a branch up to it that must be rebased, or a stack behind its base branch. The first three keep it from merging, so they
-are the sidebar's next step, in GitHub's words, before "Waiting on downstack" (`nextActionFor`), and "Merge when ready"
-cannot be turned on meanwhile ("Merging is blocked due to failing stack merge requirements", as GitHub's button says); an
-out-of-date stack merges all the same, so it is a card of its own above the next step, "This stack is out-of-date with
-its base branch". Where GitHub offers "Rebase stack" (a rebase needed or the stack out of date, to a viewer who may push
-to the base branch), so does the card: it asks first in the words of GitHub's dialog, then `pr.rebaseStack` sends
-GitHub's `stack_rebase` with the head of each branch not merged yet as the merge box lists them, asks
-`stack_rebase_status` until GitHub says it is done (45 s at most; GitHub carries on), says a stop on conflicts or an
-error in GitHub's words, and the page reloads what a force-push changes.
+are the sidebar's next step, in GitHub's words, before "Waiting on downstack" (`nextActionFor`); "Merge when ready" can
+be turned on all the same, and CarbonLayer's own waits through them (above). An out-of-date stack merges all the same,
+so it is a card of its own above the next step, "This stack is out-of-date with its base branch". Where GitHub offers
+"Rebase stack" (a rebase needed or the stack out of date, to a viewer who may push to the base branch), so does the
+card: it asks first in the words of GitHub's dialog, then `pr.rebaseStack` sends GitHub's `stack_rebase` with the head
+of each branch not merged yet as the merge box lists them, asks `stack_rebase_status` until GitHub says it is done (45 s
+at most; GitHub carries on), says a stop on conflicts or an error in GitHub's words, and the page reloads what a
+force-push changes.
 
 ## Keyboard
 

@@ -2,8 +2,8 @@
 // optional CI status checks during merge process", in the background service worker (entrypoints/background.ts), so it
 // carries on when the PR's tab closes. GitHub rebases a stack in one request (`pr.rebaseStack`) and merges it in another
 // (`pr.merge`, enqueue_stack DIRECT_MERGE from the PR at its top), but waits for nothing short of auto-merge: here,
-// CarbonLayer waits. The same runner merges a stack when it is ready ("Merge when ready", a stack merge `whenReady`) where
-// GitHub refuses its own stack auto-merge to the repository (mergeStackWhenReady): that one waits as long as it takes,
+// CarbonLayer waits. The same runner merges a stack, or a PR alone, when it is ready ("Merge when ready", a stack merge
+// `whenReady`) wherever GitHub will not turn its own auto-merge on (mergeWhenReady): it waits as long as it takes,
 // through whatever its author can still fix. GitHub's stack merge takes a stack that is only behind its base as it is, so
 // CarbonLayer rebases one only where GitHub says it must be rebased, or, with the dialog's tick, behind its base too
 // (otherwise it would force-push every branch and run the checks again for nothing). A stack merge lives in storage.local
@@ -177,13 +177,14 @@ export async function advanceStackMerge(merge: StackMerge, github: GitHubThrough
  * done where GitHub says the stack must be rebased, and where it is only behind its base when `rebase` is asked for, as
  * GitHub's stack merge takes an out-of-date stack as it is); then the checks of every PR: each
  * required one must pass, and unless optional ones are ignored, every other one must finish successfully too (success,
- * neutral or skipped); a failure stops the merge. Last, GitHub must say each PR can merge with those below it (its
- * verdict READY, its merge requirements MERGEABLE). Nothing in the way: merge.
+ * neutral or skipped); a failure stops the merge. A draft waits until it is marked ready for review, whatever its
+ * checks say. Last, GitHub must say each PR can merge with those below it (its verdict READY, its merge requirements
+ * MERGEABLE). Nothing in the way: merge.
  * Merging when ready (`whenReady`) waits through what the stack's author can still fix: a failing check (until it passes,
- * run again or after a push) and new commits. It also waits for every optional check to finish, though one that fails
- * does not hold it, and for the checks a PR's head before had to show up on a new head (`notStarted`, by PR number): a
- * pipeline GitHub starts through a webhook reports a moment after the push. It merges the PRs still open, whichever
- * merged meanwhile, and only a closed PR and conflicts stop it.
+ * run again or after a push), new commits, and conflicts, of the branch or of the stack, in GitHub's words. It also
+ * waits for every optional check to finish, though one that fails does not hold it, and for the checks a PR's head
+ * before had to show up on a new head (`notStarted`, by PR number): a pipeline GitHub starts through a webhook reports
+ * a moment after the push. It merges the PRs still open, whichever merged meanwhile, and only a closed PR stops it.
  */
 export function whatTheStackWaitsFor(
   readiness: StackReadiness,
@@ -200,10 +201,12 @@ export function whatTheStackWaitsFor(
   if (gone) return { kind: 'stop', reason: `#${gone.number} was ${gone.state === 'MERGED' ? 'merged' : 'closed'} meanwhile.` };
   const pushedTo = whenReady ? undefined : prs.find((pr) => (heads[String(pr.number)] ?? pr.headOid) !== pr.headOid);
   if (pushedTo) return { kind: 'stop', reason: `New commits were pushed to #${pushedTo.number} since the merge started. Review them, then merge again.` };
-  // GitHub's merge box sections about the stack's branches, in its words.
+  // GitHub's merge box sections about the stack's branches, in its words. Conflicts stop the dialog's merge; merging
+  // when ready waits until they are resolved, as its author may resolve them any time.
+  const conflicts = (reason: string): StackWait | { kind: 'stop'; reason: string } => (whenReady ? { kind: 'conflicts', reason } : { kind: 'stop', reason });
   const section = readiness.stackSection?.kind;
-  if (section === 'current-conflicts' || readiness.mergeStatus === 'DIRTY') return { kind: 'stop', reason: 'This branch has conflicts that must be resolved' };
-  if (section === 'conflicts') return { kind: 'stop', reason: 'This stack has conflicts that must be resolved' };
+  if (section === 'current-conflicts' || readiness.mergeStatus === 'DIRTY') return conflicts('This branch has conflicts that must be resolved');
+  if (section === 'conflicts') return conflicts('This stack has conflicts that must be resolved');
   if (section === 'rebase-required' || (rebase && section === 'rebase-optional')) return { kind: 'rebase' };
 
   let requiredPassed = 0;
@@ -226,6 +229,10 @@ export function whatTheStackWaitsFor(
       }
     }
   }
+  // A draft is waited on ahead of its checks: many workflows skip a draft, and nothing merges one until it is marked
+  // ready for review.
+  const draft = prs.find(({ verdict }) => verdict.status === 'DRAFT');
+  if (draft) return { kind: 'github', number: draft.number, status: draft.verdict.status };
   const missing = prs.reduce((count, pr) => count + (notStarted[String(pr.number)]?.length ?? 0), 0);
   if (requiredPassed < required || optionalRunning > 0 || missing > 0) {
     return { kind: 'checks', requiredPassed, required, optionalRunning, ...(missing > 0 && { notStarted: missing }) };
@@ -241,21 +248,23 @@ export function isUnderWay(merge: StackMerge): boolean {
 }
 
 /**
- * Turns "Merge when ready" on for a PR of a GitHub-native stack, merging `stack` (its open PRs from the bottom through
- * this one): GitHub's own stack auto-merge first (`pr.setAutoMerge`). Where GitHub refuses it because the repository does
- * not have it ("Stack auto-merge is not enabled.", whatever the case), CarbonLayer merges the stack when it is ready
- * instead, in the background: a stack merge `whenReady`, which goes by GitHub's own merge rules and also waits for every
- * optional check to finish (one that fails does not hold it, as on GitHub), rebases the stack before it merges only where
- * GitHub says it must be rebased (whatTheStackWaitsFor), and merges with the commit GitHub proposes
- * then. Where GitHub refuses it as not ready yet (isGitHubNotReadyYet), as while it finishes another operation on the
- * stack ("Another stack operation is in progress. Please try again."), it is asked again (askUntilGitHubIsReady) for 3
- * minutes from that first refusal (`onBusy`, in GitHub's words), after which GitHub's last refusal is the page's to
- * show; `signal` stops it asking, before a request and while it waits, rejecting with its reason. Any other refusal is
- * GitHub's, for the page to show as it does. Resolves with who will merge it.
+ * Turns "Merge when ready" on for a PR, merging `merging`: in a GitHub-native stack its open PRs from the bottom
+ * through this one, else this PR alone. GitHub's own auto-merge first (`pr.setAutoMerge`, its stack auto-merge in a
+ * native stack). Where GitHub refuses it as not ready yet (isGitHubNotReadyYet), as while it finishes another operation
+ * on the stack ("Another stack operation is in progress. Please try again."), it is asked again (askUntilGitHubIsReady)
+ * for 3 minutes from that first refusal (`onBusy`, in GitHub's words). Where GitHub will not turn it on, whatever it
+ * answers (a draft, a PR that can merge now, the stack's branches, a PR below not ready, a repository without stack
+ * auto-merge, GitHub still not ready after those 3 minutes), CarbonLayer merges it when it is ready instead, in the
+ * background: a stack merge `whenReady`, which goes by GitHub's own merge rules and also waits for every optional check
+ * to finish (one that fails does not hold it, as on GitHub), rebases the stack before it merges only where GitHub says
+ * it must be rebased (whatTheStackWaitsFor), and merges with the commit GitHub proposes then. So the switch stays on
+ * whatever state the PR and its stack are in: it is remembered, which does not mean it will merge. `signal` stops it
+ * asking, before a request and while it waits, rejecting with its reason and arming nothing. Resolves with who will
+ * merge it.
  */
-export async function mergeStackWhenReady(
+export async function mergeWhenReady(
   prId: string,
-  stack: Pick<StackMergeRequest, 'repo' | 'number' | 'prs' | 'trunk' | 'method' | 'expectedHeadOid'>,
+  merging: Pick<StackMergeRequest, 'repo' | 'number' | 'prs' | 'trunk' | 'method' | 'expectedHeadOid'>,
   source: { setAutoMerge(prId: string, enabled: boolean, method: MergeMethod): Promise<void>; startStackMerge(request: StackMergeRequest): Promise<void> },
   { signal, onBusy }: { signal?: AbortSignal; onBusy?: (refusal: string) => void } = {},
 ): Promise<'github' | 'carbonlayer'> {
@@ -263,12 +272,16 @@ export async function mergeStackWhenReady(
   // stack was force-pushed, and took the same request less than two minutes later with checks still running: what it
   // waits for is another stack operation, not the checks. Which operation held it is UNVERIFIED.
   try {
-    await askUntilGitHubIsReady(() => source.setAutoMerge(prId, true, stack.method), { giveUpAfter: 3 * 60_000, signal, onNotReady: onBusy });
+    await askUntilGitHubIsReady(() => source.setAutoMerge(prId, true, merging.method), { giveUpAfter: 3 * 60_000, signal, onNotReady: onBusy });
     return 'github';
   } catch (error) {
-    if (!(error instanceof Error) || !/stack auto-merge is not enabled/i.test(error.message)) throw error;
+    // Stopped by the reader's next change, or by leaving the page: nothing to arm.
+    if (signal?.aborted) throw error;
+    // None of GitHub's refusals of auto-merge says the viewer may not merge at all
+    // (docs/research/github-web-mutations.md, item 4, "Refusals"; what GitHub answers such a viewer is UNVERIFIED):
+    // armed for one, CarbonLayer's own merge stops at its merge, in GitHub's words.
   }
-  await source.startStackMerge({ ...stack, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true });
+  await source.startStackMerge({ ...merging, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true });
   return 'carbonlayer';
 }
 
@@ -336,14 +349,16 @@ export class UnansweredRequest extends Error {
 
 /**
  * What GitHub is still to say before the stack can merge: its checks so far, or the first PR GitHub has not said can
- * merge. A merge an earlier build stored while merging when ready may wait for a rebase of the stack (`stack-rebase`):
- * this build rebases it at its next look instead, and still reads it, as stack merges with one it cannot read are
- * forgotten whole (readStackMerges in entrypoints/background.ts).
+ * merge (a draft's status DRAFT); merging when ready, also conflicts, in GitHub's words. A merge an earlier build
+ * stored while merging when ready may wait for a rebase of the stack (`stack-rebase`): this build rebases it at its
+ * next look instead, and still reads it, as stack merges with one it cannot read are forgotten whole (readStackMerges
+ * in entrypoints/background.ts).
  */
 const stackWaitSchema = z.discriminatedUnion('kind', [
   /** `notStarted`: merging when ready, the checks the PRs' heads before had that their new heads do not show yet. */
   z.object({ kind: z.literal('checks'), requiredPassed: z.number(), required: z.number(), optionalRunning: z.number(), notStarted: z.optional(z.number()) }),
   z.object({ kind: z.literal('github'), number: z.number(), status: z.nullable(z.string()) }),
+  z.object({ kind: z.literal('conflicts'), reason: z.string() }),
   z.object({ kind: z.literal('stack-rebase') }),
 ]);
 
@@ -382,10 +397,11 @@ export const stackMergeRequestSchema = z.object({
    */
   rebaseFirst: z.boolean(),
   /**
-   * Armed by "Merge when ready" where GitHub has no stack auto-merge for the repository (mergeStackWhenReady), rather than
-   * started from the merge dialog: it waits with no time cap through failing checks, missing reviews and new commits, and
-   * for every check to finish, optional ones too whatever `ignoreOptionalChecks` says, rebases the stack itself only where
-   * it must be rebased, and stops only on a closed PR, conflicts, or a rebase or merge GitHub refused.
+   * Armed by "Merge when ready" where GitHub will not turn its own auto-merge on (mergeWhenReady), rather than started
+   * from the merge dialog, for a stack or a PR alone: it waits with no time cap through failing checks, missing
+   * reviews, a draft, conflicts and new commits, and for every check to finish, optional ones too whatever
+   * `ignoreOptionalChecks` says, rebases the stack itself only where it must be rebased, and stops only on a closed PR,
+   * or a rebase or merge GitHub refused.
    */
   whenReady: z.boolean(),
 });
