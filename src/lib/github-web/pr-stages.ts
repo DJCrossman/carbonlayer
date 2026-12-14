@@ -2,7 +2,8 @@
 // The page's cache decides when a stage is asked for again (src/app/query-cache.tsx), so every request here goes to
 // GitHub, and stages asked for in the same moment share it while it is on its way: the page's HTML, fetched once, feeds
 // the header, the activity, the threads, the merge box and the stack; base_comparison_info feeds the files and the
-// threads' positions.
+// threads' positions. A stack the branches make comes in two answers, its first chunk and then its whole, and what the
+// first was answered is kept for the second (`firstChunksAsked`).
 
 import { z } from 'zod/mini';
 import type { ChangedFileDiff, CheckRunSummary, PrStage, PrStages, PrSummary, RepoRef, UserRef } from '../model';
@@ -19,10 +20,10 @@ import { authorHeaderAnswer, graphiteStackComment, nativeStackSchema, resolveSta
 import { conversationsIn, reviewThreads, threadsAnswer } from './threads';
 import { descriptionPermalink, reactionsIn, timelineFrom } from './timeline';
 
-/** One stage of a PR's page. */
-export function fetchPrStage<S extends PrStage>(stage: S, { repo, number }: { repo: RepoRef; number: number }): Promise<PrStages[S]> {
+/** One stage of a PR's page; `whole` asks the stack stage for a stack the branches make whole, past its first chunk. */
+export function fetchPrStage<S extends PrStage>(stage: S, { repo, number, whole }: { repo: RepoRef; number: number; whole?: boolean }): Promise<PrStages[S]> {
   const pull = { repo, number, path: `/${repo.owner}/${repo.name}/pull/${number}` };
-  return stages[stage](answersFor(pull), pull);
+  return stages[stage](answersFor(pull), pull, whole);
 }
 
 /** The diffs of up to 20 of a PR's changed files, by path: the rest of the files stage, a batch at a time. */
@@ -31,14 +32,15 @@ export function fetchFileDiffs({ repo, number, paths }: { repo: RepoRef; number:
 }
 
 /**
- * Stops sharing the requests still on their way, so a stage asked for after a successful write asks GitHub after it,
- * rather than taking an answer GitHub gave before the write.
+ * Stops sharing the requests still on their way, and forgets what the first chunks of stacks were answered, so a stage
+ * asked for after a successful write asks GitHub after it, rather than taking an answer GitHub gave before the write.
  */
 export function forgetPrAnswers(): void {
   for (const waiting of Object.values(answers)) waiting.clear();
+  firstChunksAsked.clear();
 }
 
-const stages: { [S in PrStage]: (github: GitHubAnswers, pull: Pull) => Promise<PrStages[S]> } = {
+const stages: { [S in PrStage]: (github: GitHubAnswers, pull: Pull, whole?: boolean) => Promise<PrStages[S]> } = {
   header: async (github, pull) => {
     const [page, tabCounts, diffstat] = await Promise.all([github.page(), github.tabCounts(), github.diffstat()]);
     // Signed out, GitHub still serves a public PR's page (and the routes that work signed out) with an empty `user-login`.
@@ -171,8 +173,19 @@ const stages: { [S in PrStage]: (github: GitHubAnswers, pull: Pull) => Promise<P
     return { ...checks, emptyReason };
   },
 
-  stack: async (github, pull) => {
-    const [header, page] = await Promise.all([stages.header(github, pull), github.page()]);
+  stack: async (github, pull, whole) => {
+    // The whole of a stack the branches make asks GitHub what its first chunk asked and more, its own page among them:
+    // what the first chunk was answered is taken here, so only what it left out is asked.
+    const key = pull.path.toLowerCase();
+    const asked = (whole ? firstChunksAsked.get(key) : undefined) ?? {
+      header: stages.header(github, pull),
+      page: github.page(),
+      searches: new Map<string, Promise<PrSummary[]>>(),
+      headers: new Map<number, Promise<z.infer<typeof authorHeaderAnswer> | null>>(),
+      conversations: new Map<number, Promise<PrSummary['conversations']>>(),
+    };
+    firstChunksAsked.delete(key);
+    const [header, page] = await Promise.all([asked.header, asked.page]);
     const { stack, repository } = layoutOf(page, pull);
     // The page puts everything it knows about this PR in its own entry; the header is what the stack itself needs.
     const { bodyHtml, descriptionReactions, descriptionUrl, descriptionMarkdown, editableDescription, headOid, viewerCanUpdate, viewerDidAuthor, viewerLogin, stackSource, ...summary } = header;
@@ -189,30 +202,46 @@ const stages: { [S in PrStage]: (github: GitHubAnswers, pull: Pull) => Promise<P
       // The page counts them from the threads it shows.
       conversations: null,
     };
-    return {
-      stack: await resolveStack(
-        { current, nativeStack: stack?.pulls?.length ? stack : null, page, defaultBranch: repository?.defaultBranch ?? undefined },
-        {
-          mergeability: (number) => answersFor({ repo: pull.repo, number, path: `/${pull.repo.owner}/${pull.repo.name}/pull/${number}` }).stackMergeability(),
-          authorsOpenPulls: () => github.authorsOpenPulls(header.author.login),
-          findOpenPullsByBranch: (branch) => github.openPullsByBranch(branch),
-          conversations: (number) =>
+    const resolved = await resolveStack(
+      { current, nativeStack: stack?.pulls?.length ? stack : null, page, defaultBranch: repository?.defaultBranch ?? undefined, whole },
+      {
+        mergeability: (number) => answersFor({ repo: pull.repo, number, path: `/${pull.repo.owner}/${pull.repo.name}/pull/${number}` }).stackMergeability(),
+        authorsOpenPulls: () => github.authorsOpenPulls(header.author.login),
+        findOpenPullsByBranch: (branch) => {
+          const qualifier = 'base' in branch ? `base:${branch.base}` : `head:${branch.head}`;
+          const found = asked.searches.get(qualifier) ?? github.openPullsByBranch(branch);
+          asked.searches.set(qualifier, found);
+          return found;
+        },
+        conversations: (number) => {
+          const conversations =
+            asked.conversations.get(number) ??
             answersFor({ repo: pull.repo, number, path: `/${pull.repo.owner}/${pull.repo.name}/pull/${number}` })
               .threads()
               .then(conversationsIn, (error: unknown) => {
                 console.debug('[gg]', `page_data/threads for ${pull.repo.owner}/${pull.repo.name}#${number} failed; its stack entry shows no conversations:`, error instanceof Error ? error.message : error);
                 return null;
-              }),
-          header: (number) =>
+              });
+          asked.conversations.set(number, conversations);
+          return conversations;
+        },
+        header: (number) => {
+          const answer =
+            asked.headers.get(number) ??
             answersFor({ repo: pull.repo, number, path: `/${pull.repo.owner}/${pull.repo.name}/pull/${number}` })
               .header()
               .catch((error: unknown) => {
                 console.debug('[gg]', `page_data/header for ${pull.repo.owner}/${pull.repo.name}#${number} failed; its stack entry shows no author, and the stack's line is not continued through it:`, error instanceof Error ? error.message : error);
                 return null;
-              }),
+              });
+          asked.headers.set(number, answer);
+          return answer;
         },
-      ),
-    };
+      },
+    );
+    // Kept only for a whole that will be asked for: a first chunk with PRs still to come.
+    if (!whole && resolved.pending) firstChunksAsked.set(key, asked);
+    return { stack: resolved };
   },
 
   meta: async (github) => {
@@ -344,6 +373,24 @@ const labelsAnswer = z.object({ labels: z.nullish(z.array(z.object({ name: z.str
 
 /** page_data/assignees (the fields read here). */
 const assigneesAnswer = z.object({ assignees: z.nullish(z.array(z.object({ login: z.nullish(z.string()), displayLogin: z.nullish(z.string()), avatarUrl: z.nullish(z.string()) }))) });
+
+/**
+ * What the stack stage asked GitHub for the first chunk of a stack the branches make, by the viewed PR's path (lower
+ * case), until its whole is asked for (`pr.fetchStack` with `whole`, which the page sends once the first chunk is in):
+ * the PR's header and page, and each search, page header and conversations the stack looked up, so the whole asks GitHub
+ * only for what the first chunk left out. The whole takes it; the next first chunk replaces it; a write forgets it.
+ */
+const firstChunksAsked = new Map<
+  string,
+  {
+    header: Promise<PrStages['header']>;
+    page: Promise<Document>;
+    /** By `base:<branch>` or `head:<branch>`. */
+    searches: Map<string, Promise<PrSummary[]>>;
+    headers: Map<number, Promise<z.infer<typeof authorHeaderAnswer> | null>>;
+    conversations: Map<number, Promise<PrSummary['conversations']>>;
+  }
+>();
 
 /** GitHub's answers while they are on their way, a map for each request, by `<pull path> <variant>`. */
 const answers = {

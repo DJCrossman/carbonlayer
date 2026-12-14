@@ -248,6 +248,11 @@ export const stackSchema = z.object({
    * open PRs ('branches'); 'none' means a single, unstacked PR.
    */
   source: z.enum(['native', 'graphite-comment', 'branches', 'none']),
+  /**
+   * The PRs a search listed that the first chunk of a stack the branches make has not asked about yet, how many off each
+   * entry they sit on: the whole stack (`pr.fetchStack` with `whole`) has them. Absent when there are none.
+   */
+  pending: z.optional(z.array(z.object({ parentNumber: z.number(), count: z.number() }))),
 });
 
 export type Stack = z.infer<typeof stackSchema>;

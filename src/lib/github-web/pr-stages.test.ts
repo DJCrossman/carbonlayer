@@ -284,6 +284,43 @@ describe('the PR page in stages', () => {
     expect(requests.toSorted()).toEqual(['diffstat', 'page', 'pull/2/page_data/header', 'pull/2/page_data/threads', 'pulls/search base:fix', 'pulls/search base:fix-more', 'tab_counts']);
   });
 
+  it('answers a stack the branches make in two, the whole asking GitHub only what its first chunk left out', async () => {
+    // Eight PRs on #1's head branch, which the search lists newest first, none on theirs.
+    const children = [9, 8, 7, 6, 5, 4, 3, 2];
+    requests = serveGitHub({}, 'ana', {
+      'pulls/search base:fix': {
+        payload: {
+          pullsDashboardSurfaceContentRoute: {
+            results: children.map((number) => ({ id: `PR_${number}`, number, title: `PR ${number}`, repoNameWithOwner: 'o/r', author: { displayLogin: 'cy' }, createdAt: '2026-10-01T00:00:00Z', updatedAt: '2026-10-02T00:00:00Z' })),
+            totalCount: children.length,
+          },
+        },
+      },
+      ...Object.fromEntries(
+        children.flatMap((number) => [
+          [`pull/${number}/page_data/header`, { pullRequest: { baseBranch: 'fix', headBranch: `fix-${number}`, headRepositoryOwnerLogin: 'o', headRepositoryName: 'r' } }],
+          [`pull/${number}/page_data/threads`, { threads: [] }],
+        ]),
+      ),
+    });
+    const { stack: first } = await loadStage('stack');
+    expect(first.entries.map((entry) => entry.number)).toEqual([1, 9]);
+    expect(first.forks.map((fork) => fork.number)).toEqual([8, 7, 6, 5, 4]);
+    expect(first.pending).toEqual([{ parentNumber: 1, count: 2 }]);
+    // The PR's own page, and each of the six newest children's header, search and threads.
+    const asked = requests.splice(0);
+    const newest = children.slice(0, 6);
+    expect(asked.toSorted()).toEqual(
+      ['page', 'tab_counts', 'diffstat', 'pulls/search base:fix', ...newest.flatMap((number) => [`pull/${number}/page_data/header`, `pull/${number}/page_data/threads`, `pulls/search base:fix-${number}`])].sort(),
+    );
+    const { stack: whole } = prStagesSchema.shape.stack.parse(await call('pr.fetchStack', { repo, number: 1, whole: true }));
+    expect(whole.entries.map((entry) => entry.number)).toEqual([1, 9]);
+    expect(whole.forks.map((fork) => fork.number)).toEqual([8, 7, 6, 5, 4, 3, 2]);
+    expect(whole).not.toHaveProperty('pending');
+    // Only #3 and #2, which the first chunk left out; nothing it asked, the PR's own page neither.
+    expect(requests.toSorted()).toEqual([3, 2].flatMap((number) => [`pull/${number}/page_data/header`, `pull/${number}/page_data/threads`, `pulls/search base:fix-${number}`]).sort());
+  });
+
   it('asks a signed-out viewer to sign in from the header', async () => {
     requests = serveGitHub({}, '');
     await expect(loadStage('header')).rejects.toThrow(SIGNED_OUT);
@@ -311,8 +348,8 @@ async function loadStage<S extends PrStage>(stage: S): Promise<PrStages[S]> {
  * github.com for PR o/r#1, recording each request as its page_data route (`page` for the page itself, `POST <route>`
  * for a write, `actions` for the branch's Actions list, `actions/runs/<id>` for a run's page, `reactions` for a reaction,
  * `issues/1/<route>` for the PR's issue: its sidebar's menus and forms, `pulls/search <qualifier>` for a search of the
- * dashboard's by its last qualifier, which lists nothing unless `answers` says, `pull/2/page_data/<route>` for another
- * PR's). The PR is on the repository's default branch. `failing` answers a route
+ * dashboard's by its last qualifier, which lists nothing unless `answers` says, `pull/<n>/page_data/<route>` for another
+ * PR's, #2 to #9). The PR is on the repository's default branch. `failing` answers a route
  * with that status instead, `answers` with that answer. Each call has a head commit of its own: what the Actions list
  * says about a commit is kept 5 minutes.
  */
@@ -388,7 +425,7 @@ function serveGitHub(failing: Record<string, number> = {}, viewer = 'ana', answe
     vi.fn(async (url: string, init?: RequestInit) => {
       const route =
         (url.startsWith('/pulls/search?') ? `pulls/search ${new URLSearchParams(url.split('?')[1]).get('q')?.split(' ').at(-1)}` : undefined) ??
-        /\/o\/r\/(pull\/2\/page_data\/[a-z_]+)/.exec(url)?.[1] ??
+        /\/o\/r\/(pull\/[2-9]\/page_data\/[a-z_]+)/.exec(url)?.[1] ??
         /\/o\/r\/(actions(?:\/runs\/\d+)?|reactions|issues\/1\/[a-z_]+)/.exec(url)?.[1] ?? /\/o\/r\/pull\/1(?:\/page_data\/([a-z_]+))?/.exec(url)?.[1] ?? 'page';
       asked.push(init?.method ? `${init.method} ${route}` : route);
       const status = failing[route];

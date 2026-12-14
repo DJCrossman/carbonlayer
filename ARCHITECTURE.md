@@ -453,7 +453,17 @@ dropped in a row, as their headers answer, and the search is taken to have ignor
 asked, so such a search finds no stack. A PR left out, and a search given up on, each say so in a `[gg]` debug line.
 At most 25 searches in all, the card's 25-entry window. A PR with no stack on
 the default branch costs one search; on another branch no open PR is from, two; a stack of k PRs about a search and a
-header for each, then each other entry's threads as for any stack. The header stage says such a stack is likely, so the
+header for each, then each other entry's threads as for any stack. Such a stack comes in two answers, so the card draws
+before every fork is known: the first chunk asks, of the PRs each `base:` search lists, only the newest six
+(`FORKS_IN_FIRST_CHUNK` forks and the one the line goes on through) and counts the rest by the entry they sit on
+(`Stack.pending`), which the card draws as a skeleton fork row each, right above that entry and below its forks
+(`stackRowsFor`); the stage's query then asks `pr.fetchStack` again with `whole` (`prStageQuery` writes the first chunk
+to the cache where it had nothing of the stack, as TanStack's `streamedQuery` does, and a stack it had stays until the
+whole arrives). The content script keeps what the first chunk was answered, by the PR's path, for that second call
+(`firstChunksAsked` in `pr-stages.ts`: the PR's header and page, each search, page header and thread), so the whole asks
+only for the rest; a write forgets it. core#11578, eleven PRs on its head branch and nothing on theirs, cost 37 requests
+before the card drew anything; now 22, then 15 for the whole, 37 in all. A stack whose rest GitHub does not answer keeps
+its first chunk, without the skeletons (`prDetailFrom`). The header stage says such a stack is likely, so the
 card's skeleton shows while it loads, for a PR based on a branch other than the default (`stackSourceOf`); one on the
 default branch that others sit on shows the card once the stack arrives. The card's header tags a stack GitHub doesn't
 track, from Graphite's comment or the branches, "Graphite stack" in the inbox's amber, saying on hover which found it;

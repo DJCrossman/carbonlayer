@@ -7,6 +7,12 @@ import type { GraphiteStackPlace, PrDetail, PrSummary, RepoRef, Stack, StackBran
 import { branchesIn } from './inbox';
 import { githubUser, politely } from './session';
 
+/**
+ * The forks off each entry the first chunk of a stack the branches make shows: the PRs a search lists on an entry's head
+ * branch are asked newest first, this many and the one the line goes on through, and the rest left for the whole stack.
+ */
+const FORKS_IN_FIRST_CHUNK = 5;
+
 export async function resolveStack(
   subject: {
     current: PrSummary & Pick<PrDetail, 'headRepository'>;
@@ -14,6 +20,11 @@ export async function resolveStack(
     page: Document;
     /** The repository's default branch, where the page names it: the line its branches make stops there. */
     defaultBranch?: string;
+    /**
+     * A stack the branches make with every PR on each branch; without it, its first chunk (`lineOfBranches`), the rest
+     * counted in `pending`. GitHub's stack and Graphite's comment come whole either way.
+     */
+    whole?: boolean;
   },
   lookups: {
     /** An entry's own page_data/stack_mergeability: GitHub's verdict on merging it with those below it; null when GitHub did not answer. */
@@ -77,7 +88,7 @@ export async function resolveStack(
 
   // Neither GitHub nor Graphite's comment names a stack (offstreetparking/core#10516-#10525, chained branch to branch,
   // had neither): the line the viewed PR's branches make with the open PRs on and below them, as the inbox chains its rows.
-  const line = await lineOfBranches(current, subject.defaultBranch, lookups);
+  const line = await lineOfBranches(current, subject.defaultBranch, lookups, subject.whole ?? false);
   if (line.entries.length > 1) return { ...(await entriesAround(current, line, line.pulls, lookups)), trunk: line.trunk, source: 'branches' };
 
   return { entries: [{ ...current, parentNumber: null }], forks: [], currentIndex: 0, trunk: current.baseRefName, source: 'none' };
@@ -359,18 +370,19 @@ function pullNamedBy(link: Element | undefined, number: number, icon: Element | 
 /**
  * The stack as the card shows it around the viewed PR: at most 25 entries of its line, centred on it, and the forks off
  * them, each as the search (`open`) lists it, else as the stack's listing names it, with its conversations and, where
- * neither said, who opened it.
+ * neither said, who opened it; and the PRs still to come off those entries.
  */
 async function entriesAround(
   current: PrSummary,
-  whole: { entries: GraphiteEntry[]; forks: GraphiteEntry[] },
+  whole: { entries: GraphiteEntry[]; forks: GraphiteEntry[]; pending?: Stack['pending'] },
   open: Map<number, PrSummary>,
   lookups: { conversations(number: number): Promise<PrSummary['conversations']>; header(number: number): Promise<AuthorHeaderAnswer | null> },
-): Promise<Pick<Stack, 'entries' | 'forks' | 'currentIndex'>> {
+): Promise<Pick<Stack, 'entries' | 'forks' | 'currentIndex' | 'pending'>> {
   const index = whole.entries.findIndex((entry) => entry.number === current.number);
   const start = Math.max(0, Math.min(index - 12, whole.entries.length - 25));
   const line = whole.entries.slice(start, start + 25);
   const forks = whole.forks.filter((fork) => line.some((entry) => entry.number === fork.parentNumber));
+  const pending = whole.pending?.filter(({ parentNumber }) => line.some((entry) => entry.number === parentNumber)) ?? [];
   const named = [...line, ...forks].map((entry): StackEntry => {
     const known = entry.number === current.number ? current : open.get(entry.number);
     return known
@@ -378,7 +390,12 @@ async function entriesAround(
       : stackNeighbour(current, { ...entry, headRefName: '', baseRefName: '', mergeStatus: entry.isDraft ? 'DRAFT' : 'UNKNOWN', nativeStack: null });
   });
   const found = await withConversationsAndAuthors(named, current, lookups);
-  return { entries: found.slice(0, line.length), forks: found.slice(line.length), currentIndex: line.findIndex((entry) => entry.number === current.number) };
+  return {
+    entries: found.slice(0, line.length),
+    forks: found.slice(line.length),
+    currentIndex: line.findIndex((entry) => entry.number === current.number),
+    ...(pending.length > 0 && { pending }),
+  };
 }
 
 /**
@@ -396,7 +413,12 @@ async function entriesAround(
  * still take, so which it lists first (UNVERIFIED without a `sort:`) changes nothing; the first five alone left
  * core#11578, with more than five on its head branch, short. Three dropped in a row, as their headers answer, and the
  * search is taken to have ignored its qualifier: the rest it lists are not asked, and it finds nothing more. At most 25
- * searches in all, the card's 25-entry window. `pulls` is every PR found, as the search lists it.
+ * searches in all, the card's 25-entry window. `pulls` is every PR found, as the search lists it. Without `whole`, the
+ * first chunk alone (core#11578, with eleven PRs on its head branch, cost 37 requests before the card drew anything):
+ * of the PRs a `base:` search lists, only the newest `FORKS_IN_FIRST_CHUNK` and one more are asked, in the order it lists
+ * them, so a PR's line goes on through the tallest chain among them and the others are its forks; the rest are counted,
+ * by the PR they sit on, in `pending` (the viewed PR's and those above it alone, whose forks are drawn), for the whole
+ * stack to ask. A search given up on leaves none.
  */
 async function lineOfBranches(
   current: PrSummary & Pick<PrDetail, 'headRepository'>,
@@ -405,19 +427,28 @@ async function lineOfBranches(
     findOpenPullsByBranch(branch: { base: string } | { head: string }): Promise<PrSummary[]>;
     header(number: number): Promise<AuthorHeaderAnswer | null>;
   },
-): Promise<{ entries: GraphiteEntry[]; forks: GraphiteEntry[]; trunk: string; pulls: Map<number, PrSummary> }> {
+  whole: boolean,
+): Promise<{ entries: GraphiteEntry[]; forks: GraphiteEntry[]; pending: NonNullable<Stack['pending']>; trunk: string; pulls: Map<number, PrSummary> }> {
   const inRepository =
     current.headRepository?.owner.toLowerCase() === current.repo.owner.toLowerCase() && current.headRepository?.name.toLowerCase() === current.repo.name.toLowerCase();
   const viewed: Candidate = { pull: current, branches: { baseRefName: current.baseRefName, headRefName: inRepository ? current.headRefName : null } };
   // Every PR found so far, by number, so none is found twice: a chain that comes back on itself stops.
   const found = new Map([[current.number, viewed]]);
   let searches = 0;
-  const confirmedBy = async (branch: { base: string } | { head: string }, confirms: (branches: StackBranches) => boolean): Promise<Candidate[]> => {
+  // The PRs a search found on or from `branch` that its header confirms, of the newest `asking` it lists, and how many
+  // it listed that were not asked.
+  const confirmedBy = async (
+    branch: { base: string } | { head: string },
+    confirms: (branches: StackBranches) => boolean,
+    asking = Infinity,
+  ): Promise<{ confirmed: Candidate[]; notAsked: number }> => {
     searches++;
     const search = 'base' in branch ? `base:${branch.base}` : `head:${branch.head}`;
     let droppedInARow = 0;
     let givenUp = false;
-    const asked = await politely((await lookups.findOpenPullsByBranch(branch)).filter((pull) => !found.has(pull.number)).slice(0, 25 - found.size), 3, async (pull): Promise<Candidate[]> => {
+    const listed = (await lookups.findOpenPullsByBranch(branch)).filter((pull) => !found.has(pull.number)).slice(0, 25 - found.size);
+    const newest = new Set(listed.map((pull) => pull.number).toSorted((a, b) => b - a).slice(0, asking));
+    const asked = await politely(listed.filter((pull) => newest.has(pull.number)), 3, async (pull): Promise<Candidate[]> => {
       if (givenUp) return [];
       const answer = await lookups.header(pull.number);
       const branches = answer && branchesIn(answer, current.repo);
@@ -440,7 +471,8 @@ async function lineOfBranches(
     });
     const confirmed = asked.flat();
     for (const candidate of confirmed) found.set(candidate.pull.number, candidate);
-    return confirmed;
+    // The whole stack gives up on such a search too, so none of it is left for the whole.
+    return { confirmed, notAsked: givenUp ? 0 : listed.length - newest.size };
   };
 
   // Down, parent by parent, to the default branch or a branch no open PR is from.
@@ -448,20 +480,24 @@ async function lineOfBranches(
   let base = current.baseRefName;
   while (base !== defaultBranch && searches < 25) {
     const branch = base;
-    const [parent] = await confirmedBy({ head: branch }, (branches) => branches.headRefName === branch);
+    const [parent] = (await confirmedBy({ head: branch }, (branches) => branches.headRefName === branch)).confirmed;
     if (!parent) break;
     below.unshift(parent);
     base = parent.branches.baseRefName;
   }
 
-  // Each PR's children, searched for once: none on a fork's head branch, and none looked for past 25 searches.
+  // Each PR's children, searched for once: none on a fork's head branch, and none looked for past 25 searches. Those the
+  // first chunk leaves for the whole stack are counted by the PR they sit on.
   const children = new Map<number, Promise<Candidate[]>>();
-  const childrenOn = async (head: string | null): Promise<Candidate[]> => {
+  const pending: NonNullable<Stack['pending']> = [];
+  const childrenOn = async (number: number, head: string | null): Promise<Candidate[]> => {
     if (!head || searches >= 25) return [];
-    return confirmedBy({ base: head }, (branches) => branches.baseRefName === head);
+    const { confirmed, notAsked } = await confirmedBy({ base: head }, (branches) => branches.baseRefName === head, whole ? Infinity : FORKS_IN_FIRST_CHUNK + 1);
+    if (notAsked > 0) pending.push({ parentNumber: number, count: notAsked });
+    return confirmed;
   };
   const childrenOf = (number: number): Promise<Candidate[]> => {
-    const asked = children.get(number) ?? childrenOn(found.get(number)?.branches.headRefName ?? null);
+    const asked = children.get(number) ?? childrenOn(number, found.get(number)?.branches.headRefName ?? null);
     children.set(number, asked);
     return asked;
   };
@@ -476,6 +512,7 @@ async function lineOfBranches(
   return {
     entries: line.map((candidate, index) => ({ ...candidate.pull, parentNumber: onLine[index - 1] ?? null })),
     forks: forks.flat(),
+    pending: pending.filter(({ parentNumber }) => [viewed, ...above].some((candidate) => candidate.pull.number === parentNumber)),
     trunk: line[0]?.branches.baseRefName ?? current.baseRefName,
     pulls: new Map([...found.values()].map((candidate) => [candidate.pull.number, candidate.pull])),
   };

@@ -1,7 +1,8 @@
 // PR page fixtures for the dev harness (`app.html?fixtures=1#/pr/acme/widgets/42`): a three-PR stack in
 // acme/widgets. #41 (bottom) is approved and green, #42 (middle) has review feedback and a failing check, both
 // mona's; #43 (top) is the viewer's own draft; and mona's closed #40 branches off #41 beside #42, a fork off the stack's line.
-// That stack is the one Graphite's comment lists; mona's #50 ← #51 ← #52 is one only their branches make.
+// That stack is the one Graphite's comment lists; mona's #50 ← #51 ← #52 is one only their branches make, and so is
+// mona's #60 with eight PRs on its head branch, more than the first chunk of its stack shows.
 // The viewer, octocat, may edit #41's and #42's descriptions and their own comment on #42's diff, the one with
 // `editableMarkdown` (GitHub lets a repository's writers edit others' comments too, which CarbonLayer does not offer), and
 // hide some of #42's comments, those `hideable`; hubot's preview comment on #41 is hidden as outdated. Patches are written as line arrays so blank context lines keep their
@@ -211,6 +212,32 @@ const branchStackEntries: StackEntry[] = [
     baseRefName: 'mona/zone-schedule-runner',
     parentNumber: 51,
   },
+];
+
+// A stack only its branches make with more forks off one entry than its first chunk shows: mona's #60 on main and eight
+// PRs on its head branch, #61 to #68, none on theirs, each as #41 is. The line goes on through #68, the newest; the
+// others are forks off #60.
+const sweepStackEntries: StackEntry[] = [
+  {
+    ...summary41,
+    id: 'PR_fixture60',
+    number: 60,
+    title: 'Sweep zones on their schedule',
+    url: 'https://github.com/acme/widgets/pull/60',
+    headRefName: 'mona/zone-sweeps',
+    baseRefName: 'main',
+    parentNumber: null,
+  },
+  ...Array.from({ length: 8 }, (_, index): StackEntry => ({
+    ...summary41,
+    id: `PR_fixture${61 + index}`,
+    number: 61 + index,
+    title: `Sweep zone ${index + 1} on its schedule`,
+    url: `https://github.com/acme/widgets/pull/${61 + index}`,
+    headRefName: `mona/zone-sweep-${index + 1}`,
+    baseRefName: 'mona/zone-sweeps',
+    parentNumber: 60,
+  })),
 ];
 
 const threads42: ReviewThread[] = [
@@ -1054,6 +1081,23 @@ export const prFixtures: PrDetail[] = [
       stack: { entries: branchStackEntries, forks: [], currentIndex: index, trunk: 'main', source: 'branches' },
     }),
   ),
+  // #60, whose page is otherwise #41's, with #68 above it and the seven others off it.
+  {
+    ...detail41,
+    id: 'PR_fixture60',
+    number: 60,
+    title: 'Sweep zones on their schedule',
+    url: 'https://github.com/acme/widgets/pull/60',
+    headRefName: 'mona/zone-sweeps',
+    baseRefName: 'main',
+    stack: {
+      entries: sweepStackEntries.filter(({ number }) => number === 60 || number === 68),
+      forks: sweepStackEntries.filter(({ number }) => number !== 60 && number !== 68),
+      currentIndex: 0,
+      trunk: 'main',
+      source: 'branches',
+    },
+  },
 ];
 
 /**

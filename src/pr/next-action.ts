@@ -226,15 +226,21 @@ export function stackToMerge(stack: Stack): StackEntry[] | null {
 
 /**
  * The rows the stack card draws, top first: the line from its tip down, each entry's forks right above it, with the
- * entry's index on the line (a fork has none). A merged PR is left out while `show.merged` is off, and a closed one while
- * `show.closed` is (Graphite's ⋯ "Show merged PRs" and "Show closed PRs"), on the line or off it, but never the viewed PR;
- * a fork whose parent is left out stays, right above the next row drawn below it.
+ * entry's index on the line (a fork has none), and on an entry's row how many forks off it are still to come
+ * (`Stack.pending`), which the card draws as skeletons right above it, below the forks it has: the older ones, which
+ * Graphite's order puts there. A merged PR is left out while `show.merged` is off, and a closed one while `show.closed` is
+ * (Graphite's ⋯ "Show merged PRs" and "Show closed PRs"), on the line or off it, but never the viewed PR; a fork whose
+ * parent is left out stays, right above the next row drawn below it. (Forks are only still to come off the viewed PR and
+ * the open PRs above it, which stay.)
  */
-export function stackRowsFor(stack: Stack, show: { merged: boolean; closed: boolean }): Array<{ pr: StackEntry; index: number | null }> {
+export function stackRowsFor(stack: Stack, show: { merged: boolean; closed: boolean }): Array<{ pr: StackEntry; index: number | null; pendingForks?: number }> {
   return stack.entries
     .map((pr, index) => ({ pr, index }))
     .reverse()
-    .flatMap(({ pr, index }): Array<{ pr: StackEntry; index: number | null }> => [...forksOff(stack.forks, pr.number).map((fork) => ({ pr: fork, index: null })), { pr, index }])
+    .flatMap(({ pr, index }): Array<{ pr: StackEntry; index: number | null; pendingForks?: number }> => [
+      ...forksOff(stack.forks, pr.number).map((fork) => ({ pr: fork, index: null })),
+      { pr, index, pendingForks: stack.pending?.find(({ parentNumber }) => parentNumber === pr.number)?.count },
+    ])
     .filter(({ pr, index }) => index === stack.currentIndex || ((pr.state !== 'MERGED' || show.merged) && (pr.state !== 'CLOSED' || show.closed)));
 }
 

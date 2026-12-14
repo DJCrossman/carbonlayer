@@ -14,7 +14,7 @@ export async function fetchPullRequestPage(repo: RepoRef, number: number): Promi
     fetchPrStage('threads', pull),
     fetchPrStage('mergeBox', pull),
     fetchPrStage('checks', pull),
-    fetchPrStage('stack', pull),
+    fetchPrStage('stack', { ...pull, whole: true }),
     fetchPrStage('meta', pull),
   ]);
   // The diffs GitHub did not send with the list, 20 paths a request, four requests at a time.

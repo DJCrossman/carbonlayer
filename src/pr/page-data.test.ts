@@ -64,6 +64,13 @@ describe('prDetailFrom', () => {
     expect(pr).not.toHaveProperty('autoMergeRange');
   });
 
+  it('keeps the forks a first chunk left out still to come while the stack loads, and none once it has answered', () => {
+    const firstChunk = { stack: { ...stack, pending: [{ parentNumber: 41, count: 2 }] } };
+    expect(prDetailFrom(header, { ...nothingYet, stack: { status: 'loading', value: firstChunk } }).stack.pending).toEqual([{ parentNumber: 41, count: 2 }]);
+    // GitHub did not answer for the rest: the stack is what the first chunk found.
+    expect(prDetailFrom(header, { ...nothingYet, stack: { status: 'ready', value: firstChunk } }).stack.pending).toBeUndefined();
+  });
+
   it("joins each file's diff to it as the diffs arrive; a file still waiting has no patch", () => {
     const [first, second] = files;
     assert.isDefined(first);

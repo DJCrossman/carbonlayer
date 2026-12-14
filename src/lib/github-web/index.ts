@@ -2,8 +2,9 @@
 // script to the endpoints GitHub's own React UI uses (docs/research/github-web-*.md). No token, no api.github.com.
 // The page's own cache (src/app/query-cache.tsx) decides when to ask again, so reads go to GitHub; only the reviewer,
 // label and assignee pickers', the comment boxes' people and teams and saved replies, and `pr.fetch`'s are kept briefly
-// here, and pr-stages.ts shares a request between the PR page's stages while it is on its way. Any successful write
-// clears what is kept, and stops sharing the requests made before it.
+// here, and pr-stages.ts shares a request between the PR page's stages while it is on its way, and keeps what the first
+// chunk of a stack was answered until its whole is asked for. Any successful write clears what is kept, and stops sharing
+// the requests made before it.
 
 import { z } from 'zod/mini';
 import { savedReplySchema, type AssigneeCandidate, type LabelCandidate, type Mention, type PrDetail, type SavedReply } from '../model';

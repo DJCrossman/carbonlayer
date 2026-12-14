@@ -658,7 +658,7 @@ describe("the line the PR's branches make with the open PRs on and below them, w
       },
     };
     const current = summary(11578, 'lint-type-aware');
-    const stack = await resolveStack({ current, page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, lookups);
+    const stack = await resolveStack({ current, page: emptyPage(), nativeStack: null, defaultBranch: 'main', whole: true }, lookups);
     expect(stack.entries.map((entry) => [entry.number, entry.parentNumber])).toEqual([
       [11578, null],
       [11590, 11578],
@@ -670,10 +670,85 @@ describe("the line the PR's branches make with the open PRs on and below them, w
     expect(asked.headers.toSorted()).toEqual(children.toSorted());
     // Listed oldest first, the line still goes on through the newest.
     const oldestFirst = await resolveStack(
-      { current, page: emptyPage(), nativeStack: null, defaultBranch: 'main' },
+      { current, page: emptyPage(), nativeStack: null, defaultBranch: 'main', whole: true },
       { ...lookups, findOpenPullsByBranch: async (branch) => (await lookups.findOpenPullsByBranch(branch)).toReversed() },
     );
     expect(oldestFirst.entries.map((entry) => entry.number)).toEqual([11578, 11590]);
+  });
+
+  describe("core#11578's stack in two: its first chunk, then the whole", () => {
+    // core#11578 on main, with twelve open PRs on its head branch and none on theirs, as above, each lookup recorded:
+    // the searches, the page headers and the conversations, in the order the stack asks them.
+    const children = Array.from({ length: 12 }, (_, index) => 11590 - index);
+    const current = summary(11578, 'lint-type-aware');
+    const github = () => {
+      const asked: { searches: string[]; headers: number[]; conversations: number[] } = { searches: [], headers: [], conversations: [] };
+      const lookups = {
+        ...noLookups,
+        findOpenPullsByBranch: async (branch: { base: string } | { head: string }) => {
+          asked.searches.push('base' in branch ? `base:${branch.base}` : `head:${branch.head}`);
+          return 'base' in branch && branch.base === 'lint-type-aware' ? children.map((number) => summary(number, '')) : [];
+        },
+        header: async (number: number) => {
+          asked.headers.push(number);
+          return authorHeaderAnswer.parse({ pullRequest: { baseBranch: 'lint-type-aware', headBranch: `lint-${number}`, headRepositoryOwnerLogin: 'o', headRepositoryName: 'r' } });
+        },
+        conversations: async (number: number) => {
+          asked.conversations.push(number);
+          return null;
+        },
+      };
+      return { asked, lookups };
+    };
+
+    it('answers the line through the newest, the five newest forks and the six others still to come, asking only about those six PRs', async () => {
+      const { asked, lookups } = github();
+      const first = await resolveStack({ current, page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, lookups);
+      expect(first.entries.map((entry) => [entry.number, entry.parentNumber])).toEqual([
+        [11578, null],
+        [11590, 11578],
+      ]);
+      expect(first.forks.map((fork) => [fork.number, fork.parentNumber])).toEqual(children.slice(1, 6).map((number) => [number, 11578]));
+      expect(first).toMatchObject({ currentIndex: 0, trunk: 'main', source: 'branches', pending: [{ parentNumber: 11578, count: 6 }] });
+      // One search on its head branch, then one on each of the six newest children's, their headers and their threads.
+      const newest = children.slice(0, 6);
+      expect(asked.searches).toEqual(['base:lint-type-aware', ...newest.map((number) => `base:lint-${number}`)]);
+      expect(asked.headers.toSorted()).toEqual(newest.toSorted());
+      expect(asked.conversations.toSorted()).toEqual(newest.toSorted());
+    });
+
+    it('answers every fork once the whole is asked, and asks GitHub nothing twice where the first chunk\'s answers are kept', async () => {
+      // The content script keeps what the first chunk asked for the whole (pr-stages.ts); here, every lookup once.
+      const { asked, lookups } = github();
+      const once = <K, T>(kept: Map<K, Promise<T>>, key: K, ask: () => Promise<T>): Promise<T> => {
+        const answer = kept.get(key) ?? ask();
+        kept.set(key, answer);
+        return answer;
+      };
+      const [searches, headers, conversations] = [new Map<string, Promise<PrSummary[]>>(), new Map<number, ReturnType<typeof lookups.header>>(), new Map<number, Promise<null>>()];
+      const keeping = {
+        ...lookups,
+        findOpenPullsByBranch: (branch: { base: string } | { head: string }) => once(searches, JSON.stringify(branch), () => lookups.findOpenPullsByBranch(branch)),
+        header: (number: number) => once(headers, number, () => lookups.header(number)),
+        conversations: (number: number) => once(conversations, number, () => lookups.conversations(number)),
+      };
+      const first = await resolveStack({ current, page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, keeping);
+      const whole = await resolveStack({ current, page: emptyPage(), nativeStack: null, defaultBranch: 'main', whole: true }, keeping);
+      expect(whole.entries.map((entry) => entry.number)).toEqual(first.entries.map((entry) => entry.number));
+      expect(whole.forks.map((fork) => [fork.number, fork.parentNumber])).toEqual(children.slice(1).map((number) => [number, 11578]));
+      expect(whole).not.toHaveProperty('pending');
+      // Each search, header and thread once in all, as the stack asked them in one go before it came in two.
+      expect(asked.searches.toSorted()).toEqual(['base:lint-type-aware', ...children.map((number) => `base:lint-${number}`)].sort());
+      expect(asked.headers.toSorted()).toEqual(children.toSorted());
+      expect(asked.conversations.toSorted()).toEqual(children.toSorted());
+    });
+  });
+
+  it('answers a stack of three whole in its first chunk, with nothing still to come', async () => {
+    const { lookups } = github([10516, 10517, 10518, 10600]);
+    const first = await resolveStack({ current: viewed(10517), page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, lookups);
+    expect(first).not.toHaveProperty('pending');
+    expect(first).toEqual(await resolveStack({ current: viewed(10517), page: emptyPage(), nativeStack: null, defaultBranch: 'main', whole: true }, lookups));
   });
 
   it("finds another author's PR in the line, as the search lists it", async () => {

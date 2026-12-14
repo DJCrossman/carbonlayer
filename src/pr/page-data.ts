@@ -119,17 +119,23 @@ export function usePrPageData(source: DataSource, repo: RepoRef, number: number)
 
 /**
  * The query for one stage of a PR's page, as the page asks it and as it is loaded ahead of a click. A stage the device does
- * not keep stays in this tab's memory for a while once no page shows it (IN_MEMORY_FOR_MS).
+ * not keep stays in this tab's memory for a while once no page shows it (IN_MEMORY_FOR_MS). A stack the branches make
+ * comes in two: its first chunk shows as soon as it is in, where the cache has nothing of the stack yet, while the query
+ * goes on to ask for the whole, as TanStack's `streamedQuery` does; a stack the cache had stays until the whole arrives.
  */
 export function prStageQuery<S extends PrStage>(
   source: DataSource,
   repo: RepoRef,
   number: number,
   stage: S,
-): { queryKey: ['pr', string, string, number, S]; queryFn: () => Promise<PrStages[S]>; gcTime?: number } {
+): { queryKey: ['pr', string, string, number, S]; queryFn: (context: { client: QueryClient }) => Promise<PrStages[S]>; gcTime?: number } {
+  const queryKey: ['pr', string, string, number, S] = ['pr', repo.owner, repo.name, number, stage];
   return {
-    queryKey: ['pr', repo.owner, repo.name, number, stage],
-    queryFn: () => source.fetchPrStage(stage, repo, number),
+    queryKey,
+    queryFn: ({ client }) =>
+      source.fetchPrStage(stage, repo, number, (first) => {
+        if (client.getQueryData(queryKey) === undefined) client.setQueryData(queryKey, first);
+      }),
     ...(!KEPT_STAGES.includes(stage) && { gcTime: IN_MEMORY_FOR_MS }),
   };
 }
@@ -214,7 +220,9 @@ export function prDetailFrom(header: PrStages['header'], data: PrPageData): PrDe
     baseOid: listed?.baseOid ?? '',
     files: listed ? listed.files.map((file) => ({ ...file, ...(listed.diffs[file.path] ?? { patch: null, previousPath: null, withheld: null, generated: false }) })) : NO_FILES,
     // Its own entry keeps GitHub's verdict on merging it as a stack, which only the stack has; whether auto-merge covers an
-    // entry only the merge box says, so each entry follows "Merge when ready" once the merge box reloads.
+    // entry only the merge box says, so each entry follows "Merge when ready" once the merge box reloads. The PRs a first
+    // chunk left out are still to come only while the stage is loading: once it has answered, or GitHub did not answer
+    // for the rest, the stack is what it has.
     stack: stack
       ? {
           ...stack,
@@ -222,6 +230,7 @@ export function prDetailFrom(header: PrStages['header'], data: PrPageData): PrDe
             ...(index === stack.currentIndex ? { ...summary, parentNumber: entry.parentNumber, readyToMergeAsStack: entry.readyToMergeAsStack } : entry),
             willMergeWhenReady: autoMergeRange?.includes(entry.number),
           })),
+          ...(data.stack.status !== 'loading' && { pending: undefined }),
         }
       : { entries: [{ ...summary, parentNumber: null }], forks: [], currentIndex: 0, trunk: header.baseRefName, source: 'none' },
   };

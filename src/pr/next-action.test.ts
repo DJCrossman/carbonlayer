@@ -336,6 +336,16 @@ describe('stackRowsFor', () => {
     expect(stackRowsFor(pr42.stack, { merged: false, closed: true }).map(({ pr }) => pr.number)).toEqual([43, 42, 40, 41]);
   });
 
+  it('counts the forks still to come off an entry on its row, which the card draws right above it, below the forks it has', () => {
+    const rows = stackRowsFor({ ...pr42.stack, pending: [{ parentNumber: 41, count: 2 }] }, { merged: true, closed: true });
+    expect(rows.map(({ pr, pendingForks }) => [pr.number, pendingForks ?? 0])).toEqual([
+      [43, 0],
+      [42, 0],
+      [40, 0],
+      [41, 2],
+    ]);
+  });
+
   it('keeps a fork whose parent is hidden, right above the next row drawn below it', () => {
     // #43 merged, and #40 open, branching off it.
     const entries = pr42.stack.entries.map((entry): StackEntry => (entry.number === 43 ? { ...entry, state: 'MERGED' } : entry));

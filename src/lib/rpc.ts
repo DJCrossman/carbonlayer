@@ -262,7 +262,11 @@ const RPC_SCHEMAS = {
   'pr.fetchThreads': { args: prPageRequest, result: prStagesSchema.shape.threads },
   'pr.fetchMergeBox': { args: prPageRequest, result: prStagesSchema.shape.mergeBox },
   'pr.fetchChecks': { args: prPageRequest, result: prStagesSchema.shape.checks },
-  'pr.fetchStack': { args: prPageRequest, result: prStagesSchema.shape.stack },
+  /**
+   * A stack the branches make answers its first chunk (`Stack.pending` counts what it left out), then, asked again with
+   * `whole`, all of it, the content script asking GitHub only what the first chunk did not.
+   */
+  'pr.fetchStack': { args: z.extend(prPageRequest, { whole: z.optional(z.boolean()) }), result: prStagesSchema.shape.stack },
   'pr.fetchMeta': { args: prPageRequest, result: prStagesSchema.shape.meta },
   /** A comment's Markdown the way GitHub renders it on this PR, for a comment box's Preview tab; it changes nothing. */
   'markdown.preview': { args: z.object({ text: z.string(), prId: z.string() }), result: z.object({ html: z.string() }) },

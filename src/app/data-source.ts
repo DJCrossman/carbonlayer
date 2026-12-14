@@ -47,8 +47,11 @@ export interface DataSource {
   listOrgPeople(org: Organization): Promise<OrgMember[]>;
   /** A page of the repositories GitHub's homepage lists under "Top repositories": the first, or the one after `cursor`. */
   listTopRepositories(cursor?: number | null): Promise<{ repos: TopRepository[]; nextCursor: number | null }>;
-  /** One stage of a PR's page (PrStages), asked of GitHub. */
-  fetchPrStage<S extends PrStage>(stage: S, repo: RepoRef, number: number): Promise<PrStages[S]>;
+  /**
+   * One stage of a PR's page (PrStages), asked of GitHub. A stack the branches make comes in two: `firstChunk` is given
+   * its first chunk (`Stack.pending` counting what it left out) as soon as it is in, and the answer is the whole stack.
+   */
+  fetchPrStage<S extends PrStage>(stage: S, repo: RepoRef, number: number, firstChunk?: (value: PrStages[S]) => void): Promise<PrStages[S]>;
   /** The diffs of up to 20 of a PR's changed files, by path. */
   fetchPrFileDiffs(repo: RepoRef, number: number, paths: string[]): Promise<Record<string, ChangedFileDiff>>;
   /**
@@ -143,7 +146,7 @@ export function createRpcDataSource(): DataSource {
     listOrgs: () => rpc('orgs.list', {}),
     listOrgPeople: (org) => rpc('orgs.people', { org: { login: org.login, isViewer: org.isViewer } }),
     listTopRepositories: (cursor) => rpc('repos.top', { cursor }),
-    fetchPrStage: (stage, repo, number) => prStageRequests[stage]({ repo, number }),
+    fetchPrStage: (stage, repo, number, firstChunk) => prStageRequests[stage]({ repo, number }, firstChunk),
     fetchPrFileDiffs: (repo, number, paths) => rpc('pr.fetchFileDiffs', { repo, number, paths }),
     fetchPrDiffLines: (repo, number, path, headOid, ranges) => rpc('pr.fetchDiffLines', { repo, number, path, headOid, ranges }),
     review: (prId, event, body, threads) => rpc('pr.review', { prId, event, body, threads }),
@@ -432,7 +435,7 @@ export function createFixtureDataSource(fixtures: Fixtures): DataSource {
     },
     // Each stage of the fixture PR after a delay of its own, so the harness fills the page in the way GitHub does.
     // GitHub sends the first file's diff with the file list; the others follow a moment later.
-    fetchPrStage: async (stage, repo, number) => {
+    fetchPrStage: async (stage, repo, number, firstChunk) => {
       const pr = edited(fixturePr(repo, number));
       await new Promise((resolve) => setTimeout(resolve, FIXTURE_STAGE_DELAYS[stage]));
       // An inbox row no fixture PR is answers its own stack, where it has one.
@@ -465,6 +468,19 @@ export function createFixtureDataSource(fixtures: Fixtures): DataSource {
         },
         meta: labelsAndAssignees.get(pr.id) ?? { labels, assignees },
       };
+      // A stack the branches make with more than five forks off an entry comes in two, as the content script's does
+      // (FORKS_IN_FIRST_CHUNK): first the five newest off each, the others counted, then, a moment later, the whole.
+      const { forks } = stages.stack.stack;
+      const pending = stack.entries
+        .map(({ number }) => ({ parentNumber: number, count: forks.filter((fork) => fork.parentNumber === number).length - 5 }))
+        .filter(({ count }) => stack.source === 'branches' && count > 0);
+      const newestForks = forks.filter((fork) => forks.filter((other) => other.parentNumber === fork.parentNumber && other.number > fork.number).length < 5);
+      const firstChunks: Partial<PrStages> = { ...(pending.length > 0 && { stack: { stack: { ...stages.stack.stack, forks: newestForks, pending } } }) };
+      const first = firstChunks[stage];
+      if (first) {
+        firstChunk?.(first);
+        await new Promise((resolve) => setTimeout(resolve, FIXTURE_STAGE_DELAYS[stage]));
+      }
       return stages[stage];
     },
     fetchPrFileDiffs: async (repo, number, paths) => {
@@ -768,14 +784,20 @@ const FIXTURE_ASSIGNEES: AssigneeCandidate[] = [
 ];
 
 /** The request that loads each stage of the PR page. */
-const prStageRequests: { [S in PrStage]: (args: { repo: RepoRef; number: number }) => Promise<PrStages[S]> } = {
+const prStageRequests: { [S in PrStage]: (args: { repo: RepoRef; number: number }, firstChunk?: (value: PrStages[S]) => void) => Promise<PrStages[S]> } = {
   header: (args) => rpc('pr.fetchHeader', args),
   activity: (args) => rpc('pr.fetchActivity', args),
   files: (args) => rpc('pr.fetchFiles', args),
   threads: (args) => rpc('pr.fetchThreads', args),
   mergeBox: (args) => rpc('pr.fetchMergeBox', args),
   checks: (args) => rpc('pr.fetchChecks', args),
-  stack: (args) => rpc('pr.fetchStack', args),
+  // A first chunk that leaves PRs out is shown while the whole stack is asked for.
+  stack: async (args, firstChunk) => {
+    const first = await rpc('pr.fetchStack', args);
+    if (!first.stack.pending) return first;
+    firstChunk?.(first);
+    return rpc('pr.fetchStack', { ...args, whole: true });
+  },
   meta: (args) => rpc('pr.fetchMeta', args),
 };
 

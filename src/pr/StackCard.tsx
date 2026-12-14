@@ -20,6 +20,7 @@ import { goToPr } from './navigation';
 import { stackRowPillFor, stackRowsFor } from './next-action';
 import { useLoadAhead } from './page-data';
 import { StackMenu } from './StackMenu';
+import { StackRowSkeleton } from './StackRowSkeleton';
 import './stack.css';
 
 /**
@@ -33,7 +34,8 @@ import './stack.css';
  * Graphite's comment lists it: the top of the stack first, an item for each PR linked to it, and trunk last. The forks
  * are left out: a list of one line has no place for them that would not read as part of it. Its ⋯ (`StackMenu`) hides
  * the stack's merged or closed PRs, but the viewed one, from the rows alone (`stackRowsFor`): the header's count and
- * Copy stack still count the whole line.
+ * Copy stack still count the whole line. While a stack the branches make has only its first chunk, each fork it left out
+ * is a skeleton row where it will go, until the whole stack takes their place.
  */
 export function StackCard({
   stack,
@@ -78,7 +80,8 @@ export function StackCard({
   useEffect(() => {
     if (!collapsed) for (const row of rows.values()) details.want(row);
   }, [rows, collapsed]);
-  // The rows top first, each entry's forks right above it, the merged and closed PRs the ⋯ hides left out.
+  // The rows top first, each entry's forks right above it and the forks still to come below those, the merged and closed
+  // PRs the ⋯ hides left out.
   const drawn = stackRowsFor(stack, { merged: showMerged, closed: showClosed });
   return (
     <Card className="stack-card">
@@ -125,12 +128,13 @@ export function StackCard({
       </div>
       {!collapsed && (
         <ol className="stack-rail">
-          {drawn.map(({ pr, index }) => {
+          {drawn.flatMap(({ pr, index, pendingForks = 0 }) => {
             const row = rows.get(pr.id);
             const found = row && details.found.get(row.id)?.enrichment;
             // What the inbox would show for it: its row's verdict and checks, what its details found over them.
             const shown = row && found ? { ...pr, reviewDecision: row.reviewDecision, ci: row.ci, ...found } : pr;
-            return (
+            return [
+              ...Array.from({ length: pendingForks }, (_, nth) => <StackRowSkeleton key={`${pr.id} pending ${nth}`} titleWidth="45%" fork />),
               <StackRow
                 key={pr.id}
                 pr={shown}
@@ -140,8 +144,8 @@ export function StackCard({
                 readyToMerge={mergingAsStack?.some(({ number }) => number === pr.number) ?? false}
                 requiredCheckNames={index === stack.currentIndex ? requiredCheckNames : (found?.requiredCheckNames ?? [])}
                 onIntent={() => loadAhead(pr)}
-              />
-            );
+              />,
+            ];
           })}
           <li className="stack-row is-trunk">
             <span className="stack-dot" />
@@ -164,14 +168,7 @@ export function StackSkeleton() {
       </div>
       <ol className="stack-rail">
         {['55%', '45%', '50%'].map((width, index) => (
-          <li key={index} className="stack-row">
-            <span className="stack-dot" />
-            <span className="stack-author">
-              <Skeleton width={16} height={16} />
-            </span>
-            <Skeleton width={28} height={10} />
-            <Skeleton width={width} height={10} />
-          </li>
+          <StackRowSkeleton key={index} titleWidth={width} />
         ))}
       </ol>
     </Card>
