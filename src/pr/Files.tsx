@@ -8,7 +8,7 @@
 import { Virtualizer } from '@pierre/diffs';
 import { FileDiff, VirtualizerContext, type FileDiffOptions, type SelectedLineRange } from '@pierre/diffs/react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent } from 'react';
 import type { DataSource, ReviewThreadDraft } from '../app/data-source';
 import { fileAnchor, type LinkedLines } from '../app/routes';
 import type { ChangedFile, PrDetail, PrStages, ReviewThread } from '../lib/model';
@@ -22,6 +22,7 @@ import { followLink } from './navigation';
 import { prFileContentsQuery, prHeldBackDiffQuery, type StageState } from './page-data';
 import { StageError } from './primitives';
 import { DiffNoteView, type NoteActions } from './Threads';
+import { storedTreeWidth, TreeResizeHandle } from './TreeResizeHandle';
 import './files.css';
 
 /** A file's change as Graphite's header tags it, after the path: a created, deleted or renamed file's; a modified one has none. */
@@ -104,6 +105,9 @@ export function FilesSection({
   const fileCount = listed.value ? pr.files.length : pr.changedFiles;
   const diffs = listed.value?.diffs;
   const missingDiff = listed.status === 'error' ? 'failed' : 'loading';
+  // The tree's width as the reader left it (TreeResizeHandle), which files.css lays the tree out at.
+  const [treeWidth, setTreeWidth] = useState(storedTreeWidth);
+  const bodyStyle: CSSProperties & Record<'--files-tree-width', string> = { '--files-tree-width': `${treeWidth}px` };
 
   return (
     <section className="pr-files" id="pr-files" aria-label="Files changed">
@@ -143,8 +147,9 @@ export function FilesSection({
         <StageError what={listed.value ? 'some of the diffs' : 'the changed files'} error={listed.error} onRetry={() => onRetry('files')} />
       )}
       {threads.status === 'error' && <StageError what="the review threads" error={threads.error} onRetry={() => onRetry('threads')} />}
-      <div className={`files-body ${review.treeOpen ? 'has-tree' : ''}`}>
+      <div className={`files-body ${review.treeOpen ? 'has-tree' : ''}`} style={bodyStyle}>
         {review.treeOpen && <FileTree pr={pr} review={review} />}
+        {review.treeOpen && <TreeResizeHandle width={treeWidth} onResize={setTreeWidth} />}
         <div className="files-diffs">
           {!listed.value && listed.status === 'loading' && <FilesSkeleton count={Math.min(Math.max(pr.changedFiles, 1), 6)} />}
           {review.order.map((file) => (
@@ -447,7 +452,7 @@ function FileTree({ pr, review }: { pr: PrDetail; review: FileReview }) {
     });
 
   return (
-    <nav className="file-tree" aria-label="Changed files">
+    <nav className="file-tree" id="pr-file-tree" aria-label="Changed files">
       <ul>{renderNodes(review.tree, 0)}</ul>
     </nav>
   );

@@ -75,7 +75,37 @@
   align-items: start;
   padding-top: 10px;
 }
-.files-body.has-tree { grid-template-columns: 240px minmax(0, 1fr); }
+/* The tree's width is the reader's (TreeResizeHandle.tsx), up to half the files view, so a width kept on a wider screen
+   leaves the diffs the rest of this one. */
+.files-body.has-tree { grid-template-columns: min(var(--files-tree-width, 240px), 50%) minmax(0, 1fr); }
+
+/* The tree's right edge, dragged to widen it (TreeResizeHandle.tsx): in the tree's cell (both placed there, or the
+   tree would be pushed into the diffs'), reaching into the gap between the tree and the diffs, and as tall as the files,
+   so that it is beside the tree wherever the page is scrolled; its accent line shows while it is hovered, dragged or
+   focused. */
+.file-tree,
+.files-tree-resize { grid-area: 1 / 1; }
+.files-tree-resize {
+  position: relative;
+  justify-self: end;
+  align-self: stretch;
+  width: 6px;
+  margin-right: -9px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.files-tree-resize:focus-visible { outline: none; }
+.files-tree-resize::after {
+  content: '';
+  position: absolute;
+  inset: 0 2px;
+  background: var(--gg-accent);
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+.files-tree-resize:hover::after,
+.files-tree-resize:focus-visible::after,
+.files-tree-resize.is-dragging::after { opacity: 1; }
 
 /* File tree */
 .file-tree {
@@ -293,5 +323,6 @@
 @media (max-width: 1100px) {
   .files-body.has-tree { grid-template-columns: minmax(0, 1fr); }
   .file-tree,
+  .files-tree-resize,
   .files-tree-toggle { display: none; }
 }
