@@ -239,9 +239,13 @@ export function stackRowsFor(stack: Stack, show: { merged: boolean; closed: bool
 }
 
 /**
- * The forks that branch off the entry numbered `number`, in the order Graphite draws them above it: each fork's own forks,
- * its sub-line, right above it.
+ * The forks that branch off the entry numbered `number`, in the order Graphite draws them above it: the newest (the
+ * highest number) at the top, whatever order the stack found them in (Graphite lists core#11578's from #11589 down to
+ * #11579), and each fork's own forks, its sub-line, right above it.
  */
 function forksOff(forks: StackEntry[], number: number): StackEntry[] {
-  return forks.filter((fork) => fork.parentNumber === number).flatMap((fork) => [...forksOff(forks, fork.number), fork]);
+  return forks
+    .filter((fork) => fork.parentNumber === number)
+    .toSorted((a, b) => b.number - a.number)
+    .flatMap((fork) => [...forksOff(forks, fork.number), fork]);
 }

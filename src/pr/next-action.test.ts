@@ -324,6 +324,14 @@ describe('stackRowsFor', () => {
     expect(stackRowsFor({ ...pr42.stack, entries, forks }, show).map(({ pr }) => pr.number)).toEqual([43, 42]);
   });
 
+  it("draws the forks off one entry newest first, top to bottom, as Graphite lists core#11578's, whatever order the stack has them in", () => {
+    const fork = pr42.stack.forks.find((entry) => entry.number === 40);
+    assert.isDefined(fork);
+    // #39, #40 and #44 all off #41.
+    const forks = [39, 40, 44].map((number): StackEntry => ({ ...fork, id: `PR_fixture${number}`, number }));
+    expect(stackRowsFor({ ...pr42.stack, forks }, { merged: true, closed: true }).map(({ pr }) => pr.number)).toEqual([43, 42, 44, 40, 39, 41]);
+  });
+
   it('hides only the state it is asked to: the closed fork stays while merged PRs are hidden', () => {
     expect(stackRowsFor(pr42.stack, { merged: false, closed: true }).map(({ pr }) => pr.number)).toEqual([43, 42, 40, 41]);
   });

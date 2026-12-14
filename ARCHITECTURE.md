@@ -432,7 +432,7 @@ PRs off the line's top, `resolveStack` continues the line upward (`lineContinued
 the comment does not place (those dependents among them) is asked for its `page_data/header`, the same request that names
 an entry's author, now also read for its branches as `branchesIn` reads them, three at a time; a PR whose base branch is
 another's head branch in the repository sits on it, and from the line's top the line goes on through the child with the
-tallest chain above it (the lowest number on a tie) until none is left, every other child along the way becoming a fork
+tallest chain above it (the newest on a tie) until none is left, every other child along the way becoming a fork
 off its parent. On core#10166, with the author's 15 open PRs in the repository, that is 13 headers (all but #10166 and
 #10167), before the 25-entry window centred on the viewed PR is cut. A top PR's comment names nothing off its top and asks
 for nothing more. A named dependent outside the author's open PRs (closed, or another author's) stays the fork the comment
@@ -447,15 +447,19 @@ search for the open PRs on each explored PR's head branch (`base:<head>`, none f
 tallest chain continuing the line and every other child of the viewed PR or one above it a fork (those of the PRs below
 it are not looked for). That `/pulls/search` honours `base:` and `head:` signed in is UNVERIFIED (GitHub's REST search
 did on offstreetparking/core, 2026-12-08), so each PR a search finds is confirmed by its own `page_data/header`
-(`branchesIn`), the first five of a search at most, three at a time, and dropped unless its branches say so: a search
-that ignored the qualifier finds no stack. At most 25 searches in all, the card's 25-entry window. A PR with no stack on
+(`branchesIn`), three at a time, each it lists that the card's 25 entries can still take, and dropped unless its
+branches say so (the first five alone left core#11578, with more than five PRs on its head branch, short); three
+dropped in a row, as their headers answer, and the search is taken to have ignored its qualifier, the rest it lists not
+asked, so such a search finds no stack. A PR left out, and a search given up on, each say so in a `[gg]` debug line.
+At most 25 searches in all, the card's 25-entry window. A PR with no stack on
 the default branch costs one search; on another branch no open PR is from, two; a stack of k PRs about a search and a
 header for each, then each other entry's threads as for any stack. The header stage says such a stack is likely, so the
 card's skeleton shows while it loads, for a PR based on a branch other than the default (`stackSourceOf`); one on the
 default branch that others sit on shows the card once the stack arrives. The card's header tags a stack GitHub doesn't
 track, from Graphite's comment or the branches, "Graphite stack" in the inbox's amber, saying on hover which found it;
 GitHub's own stack has none. Either merges a PR at a time. The card
-draws a fork as Graphite does, indented right above the entry it branches from, its dot on a short rail in the rail's own colour that curves out of the main one; the header's count, the
+draws a fork as Graphite does, indented right above the entry it branches from, its dot on a short rail in the rail's
+own colour that curves out of the main one, the forks off one entry newest first, top to bottom; the header's count, the
 sidebar's "Waiting on downstack" and Copy stack are the line's alone, the forks left out. The header's ⋯ is Graphite's
 (`StackMenu` in `src/pr/StackMenu.tsx`): View settings opens the options page, and Show merged PRs and Show closed PRs
 (`stackShowMerged` and `stackShowClosed` in settings, both on unless switched off) leave the stack's PRs in that state,

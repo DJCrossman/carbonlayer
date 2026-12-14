@@ -1,4 +1,4 @@
-import { assert, describe, expect, it } from 'vitest';
+import { assert, describe, expect, it, vi } from 'vitest';
 import type { PrDetail, PrSummary } from '../model';
 import { authorHeaderAnswer, authorIn, graphiteStackComment, graphiteStackPlace, resolveStack, stackMergeabilityAnswer } from './stack';
 
@@ -449,6 +449,25 @@ describe("Graphite's stack comment", () => {
       ]);
     });
 
+    it('goes on through the newest of two children with chains as tall, as Graphite draws it, the other a fork off their parent', async () => {
+      const current = summary(10166, 'l1');
+      // #10184 sits on #10183 beside #10171, neither with anything above it.
+      const tied = new Map([...branches, [10184, { baseBranch: 'l5', headBranch: 'l6b' }]]);
+      const stack = await resolveStack(
+        { current, page: graphiteComment([{ number: 10167, dependents: [10168, 10181] }, { number: 10166, viewed: true }]), nativeStack: null },
+        {
+          ...noLookups,
+          authorsOpenPulls: async () => [...openPulls, summary(10184, 'l6b')],
+          header: async (number) => authorHeaderAnswer.parse({ pullRequest: { ...tied.get(number), headRepositoryOwnerLogin: 'o', headRepositoryName: 'r' } }),
+        },
+      );
+      expect(stack.entries.map((entry) => entry.number)).toEqual([10166, 10167, 10181, 10182, 10183, 10184]);
+      expect(stack.forks.map((fork) => [fork.number, fork.parentNumber])).toEqual([
+        [10168, 10167],
+        [10171, 10183],
+      ]);
+    });
+
     it("leaves the comment's stack as it is when GitHub answers no header", async () => {
       const current = summary(10166, 'l1');
       const stack = await resolveStack(
@@ -577,11 +596,84 @@ describe("the line the PR's branches make with the open PRs on and below them, w
     const everyPr = async () => all.map((number) => summary(number, ''));
     const alone = await resolveStack({ current: viewed(10600), page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, { ...lookups, findOpenPullsByBranch: everyPr });
     expect(alone.source).toBe('none');
-    // The first five it lists at most.
-    expect(asked.headers).toEqual([10516, 10517, 10518, 10519, 10520]);
+    // The first three it lists are not on #10600's head branch, and none of the rest is asked.
+    expect(asked.headers).toEqual([10516, 10517, 10518]);
     const chain = await resolveStack({ current: viewed(10517), page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, { ...lookups, findOpenPullsByBranch: everyPr });
     expect(chain.entries.map((entry) => entry.number)).toEqual([10516, 10517, 10518, 10520]);
     expect(chain.forks.map((fork) => [fork.number, fork.parentNumber])).toEqual([[10519, 10517]]);
+  });
+
+  it('asks none of the rest a search lists once three PRs in a row are not on its branch, and says which and why', async () => {
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    const { asked, lookups } = github(all);
+    // On #10517's head branch the search lists #10600, #10700 and #10520 first, then #10518 and #10519, which are on it.
+    const stack = await resolveStack(
+      { current: viewed(10517), page: emptyPage(), nativeStack: null, defaultBranch: 'main' },
+      {
+        ...lookups,
+        findOpenPullsByBranch: async (branch) =>
+          'base' in branch && branch.base === 's2' ? [10600, 10700, 10520, 10518, 10519].map((number) => summary(number, '')) : lookups.findOpenPullsByBranch(branch),
+      },
+    );
+    expect(stack.entries.map((entry) => entry.number)).toEqual([10516, 10517]);
+    expect(stack.forks).toEqual([]);
+    expect(asked.headers).toEqual([10516, 10600, 10700, 10520]);
+    expect(debug.mock.calls.map(([, said]) => said)).toEqual([
+      expect.stringContaining('#10600'),
+      expect.stringContaining('#10700'),
+      expect.stringContaining('#10520'),
+      expect.stringContaining('base:s2'),
+    ]);
+    debug.mockRestore();
+  });
+
+  it('goes on asking what a search lists past one or two PRs not on its branch', async () => {
+    const { lookups } = github(all);
+    const stack = await resolveStack(
+      { current: viewed(10517), page: emptyPage(), nativeStack: null, defaultBranch: 'main' },
+      {
+        ...lookups,
+        findOpenPullsByBranch: async (branch) =>
+          'base' in branch && branch.base === 's2' ? [10600, 10518, 10700, 10520, 10519].map((number) => summary(number, '')) : lookups.findOpenPullsByBranch(branch),
+      },
+    );
+    expect(stack.entries.map((entry) => entry.number)).toEqual([10516, 10517, 10518, 10520]);
+    expect(stack.forks.map((fork) => [fork.number, fork.parentNumber])).toEqual([[10519, 10517]]);
+  });
+
+  it("finds every PR on the viewed PR's head branch, the line going on through the newest and the others forks off it, as Graphite draws core#11578", async () => {
+    // core#11578 on main, with twelve open PRs on its head branch and none on theirs, which the search lists newest first,
+    // as GitHub's REST search does.
+    const children = Array.from({ length: 12 }, (_, index) => 11590 - index);
+    const asked: { searches: string[]; headers: number[] } = { searches: [], headers: [] };
+    const lookups = {
+      ...noLookups,
+      findOpenPullsByBranch: async (branch: { base: string } | { head: string }) => {
+        asked.searches.push('base' in branch ? `base:${branch.base}` : `head:${branch.head}`);
+        return 'base' in branch && branch.base === 'lint-type-aware' ? children.map((number) => summary(number, '')) : [];
+      },
+      header: async (number: number) => {
+        asked.headers.push(number);
+        return authorHeaderAnswer.parse({ pullRequest: { baseBranch: 'lint-type-aware', headBranch: `lint-${number}`, headRepositoryOwnerLogin: 'o', headRepositoryName: 'r' } });
+      },
+    };
+    const current = summary(11578, 'lint-type-aware');
+    const stack = await resolveStack({ current, page: emptyPage(), nativeStack: null, defaultBranch: 'main' }, lookups);
+    expect(stack.entries.map((entry) => [entry.number, entry.parentNumber])).toEqual([
+      [11578, null],
+      [11590, 11578],
+    ]);
+    expect(stack).toMatchObject({ currentIndex: 0, trunk: 'main', source: 'branches' });
+    expect(stack.forks.map((fork) => [fork.number, fork.parentNumber])).toEqual(children.slice(1).map((number) => [number, 11578]));
+    // One search on its head branch, then one on each child's, newest first; each child's header once, and no other.
+    expect(asked.searches).toEqual(['base:lint-type-aware', ...children.map((number) => `base:lint-${number}`)]);
+    expect(asked.headers.toSorted()).toEqual(children.toSorted());
+    // Listed oldest first, the line still goes on through the newest.
+    const oldestFirst = await resolveStack(
+      { current, page: emptyPage(), nativeStack: null, defaultBranch: 'main' },
+      { ...lookups, findOpenPullsByBranch: async (branch) => (await lookups.findOpenPullsByBranch(branch)).toReversed() },
+    );
+    expect(oldestFirst.entries.map((entry) => entry.number)).toEqual([11578, 11590]);
   });
 
   it("finds another author's PR in the line, as the search lists it", async () => {

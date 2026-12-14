@@ -156,7 +156,7 @@ export function authorIn(header: AuthorHeaderAnswer): UserRef | null {
  * and #10167's #10181 and #10168 of a nine-PR stack). So, when it names PRs off the line's top, each of the author's other
  * open PRs, those dependents among them, is asked for its page header's branches, three at a time, and the line continues
  * from its top through the child with the tallest chain of them above it, a PR sitting on another whose head branch is its
- * base branch in this repository, the lowest number on a tie, up to where no child is left; every other child along the
+ * base branch in this repository, the newest on a tie, up to where no child is left; every other child along the
  * way is a fork off its parent, as the comment's own are. A named dependent the author's open PRs do not include (a
  * closed one, another author's) stays the fork the comment names, as does any PR whose header GitHub does not answer, so
  * with none answered the stack is the comment's alone. PRs above by another author beyond what the comment names are not
@@ -201,12 +201,14 @@ async function lineContinuedAbove(
 
 /**
  * The tallest chain of PRs stacked above the PR numbered `number`, bottom first: the child with the most PRs above it,
- * the lowest number on a tie, then its own tallest chain. `below` is the chain up to it, which a child never repeats, so
- * branches that name each other end the chain. Children are asked for one PR at a time, as the line's search finds them.
+ * then its own tallest chain. On a tie the newest child (the highest number) goes on, as Graphite draws core#11578,
+ * whose children have nothing above them: its line goes on through #11590, the newest. `below` is the chain up to it,
+ * which a child never repeats, so branches that name each other end the chain. Children are asked for one PR at a time,
+ * newest first, as the line's search finds them.
  */
 async function tallestChainAbove(number: number, childrenOf: (number: number) => Promise<Candidate[]>, below: number[]): Promise<Candidate[]> {
   let tallest: Candidate[] = [];
-  for (const child of (await childrenOf(number)).toSorted((a, b) => a.pull.number - b.pull.number)) {
+  for (const child of (await childrenOf(number)).toSorted((a, b) => b.pull.number - a.pull.number)) {
     if (child.pull.number === number || below.includes(child.pull.number)) continue;
     const chain = [child, ...(await tallestChainAbove(child.pull.number, childrenOf, [...below, number]))];
     if (chain.length > tallest.length) tallest = chain;
@@ -388,10 +390,13 @@ async function entriesAround(
  * it, the children of each PR it explores found by a `base:` search; every other child of the viewed PR or one above it
  * is a fork off it (the children of the PRs below it are not looked for). A PR from a fork, the viewed one too, has no
  * head branch here, so nothing is searched on it. That `/pulls/search` honours `base:` and `head:` signed in is
- * UNVERIFIED (GitHub's REST search did on offstreetparking/core, 2026-12-08), so each PR a search finds is confirmed by
- * its own page header's branches, the first five of a search at most, three at a time, and dropped unless they say it is
- * from or on that branch: a search that ignored the qualifier finds nothing. At most 25 searches in all, the card's
- * 25-entry window. `pulls` is every PR found, as the search lists it.
+ * UNVERIFIED (GitHub's REST search did on offstreetparking/core, 2026-12-08, and on core#11578, 2026-12-13, it listed PRs
+ * on its head branch), so each PR a search finds is confirmed by its own page header's branches, three at a time, and
+ * dropped unless they say it is from or on that branch. Every PR it lists is asked, as many as the card's 25 entries can
+ * still take, so which it lists first (UNVERIFIED without a `sort:`) changes nothing; the first five alone left
+ * core#11578, with more than five on its head branch, short. Three dropped in a row, as their headers answer, and the
+ * search is taken to have ignored its qualifier: the rest it lists are not asked, and it finds nothing more. At most 25
+ * searches in all, the card's 25-entry window. `pulls` is every PR found, as the search lists it.
  */
 async function lineOfBranches(
   current: PrSummary & Pick<PrDetail, 'headRepository'>,
@@ -409,8 +414,31 @@ async function lineOfBranches(
   let searches = 0;
   const confirmedBy = async (branch: { base: string } | { head: string }, confirms: (branches: StackBranches) => boolean): Promise<Candidate[]> => {
     searches++;
-    const hits = (await lookups.findOpenPullsByBranch(branch)).filter((pull) => !found.has(pull.number)).slice(0, 5);
-    const confirmed = (await withBranches(hits, current.repo, lookups.header)).filter((candidate) => confirms(candidate.branches));
+    const search = 'base' in branch ? `base:${branch.base}` : `head:${branch.head}`;
+    let droppedInARow = 0;
+    let givenUp = false;
+    const asked = await politely((await lookups.findOpenPullsByBranch(branch)).filter((pull) => !found.has(pull.number)).slice(0, 25 - found.size), 3, async (pull): Promise<Candidate[]> => {
+      if (givenUp) return [];
+      const answer = await lookups.header(pull.number);
+      const branches = answer && branchesIn(answer, current.repo);
+      if (branches && confirms(branches)) {
+        droppedInARow = 0;
+        return [{ pull, branches }];
+      }
+      // Whether a PR is left out turns on what GitHub answered, so the console says which and why.
+      console.debug(
+        '[gg]',
+        `#${pull.number}, which the search for ${search} found, is left out of the stack:`,
+        branches ? `its page header says it is from ${branches.headRefName ?? 'another repository'} onto ${branches.baseRefName}` : 'GitHub did not answer its page header, or it names no base branch',
+      );
+      droppedInARow++;
+      if (droppedInARow === 3) {
+        givenUp = true;
+        console.debug('[gg]', `three PRs in a row that the search for ${search} found are left out, as if it ignored its qualifier; the rest it found are not asked`);
+      }
+      return [];
+    });
+    const confirmed = asked.flat();
     for (const candidate of confirmed) found.set(candidate.pull.number, candidate);
     return confirmed;
   };
