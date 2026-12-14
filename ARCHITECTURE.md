@@ -569,14 +569,24 @@ after those 3 minutes), CarbonLayer merges the PR when it is ready itself (`merg
 does not mean it will merge. None of the refusals in `docs/research/github-web-mutations.md` (item 4, "Refusals") says
 the viewer may not merge at all, and what GitHub answers such a viewer is UNVERIFIED: armed for one, CarbonLayer's merge
 stops at its merge, in GitHub's words. It is a stack merge as above, marked `whenReady`, which the same background
-runner moves on by other rules: of the open PRs from the bottom of a native stack through this one, from this one, or of
-a PR alone, into its own base (one in no stack, or in a stack only Graphite's comment lists or only its branches make,
-which merges a PR at a time), which `pr.merge` merges with `page_data/merge` as the Merge button does. For a PR in no
-native stack `pr.fetchStackReadiness` reads GitHub's verdict from its merge box (READY for CLEAN, HAS_HOOKS or UNSTABLE,
-else the box's status), as `stack_mergeability` is not known to answer for one; a draft reads DRAFT, in a stack or not.
-It goes by GitHub's own merge rules and has no time cap, and it also waits for every optional check to finish (one that
-fails does not hold it, as on GitHub; a stack's optional CodeQL run had still been going when one merged). On a head new
-since it last looked (a push, or its own rebase) it waits, too, for the checks the head before had to show up, since a
+runner moves on by other rules: of the open PRs from the bottom of a native stack through this one, from this one; of a
+PR alone, into its own base (one in no stack, or on the trunk of a stack only Graphite's comment lists or only its
+branches make), which `pr.merge` merges with `page_data/merge` as the Merge button does; or, for a PR off the trunk of
+such a stack, of the open PRs from the bottom of its line through it, one at a time (`oneAtATime`). Then the lowest open
+PR alone is looked at: once it is on the trunk it merges by its own checks and GitHub's verdict (the merge box read, the
+top PR's, counts only once the top PR is the lowest), through `page_data/merge` as a PR alone; the PR above it then
+waits until GitHub has moved it onto the trunk, which GitHub does once the merged PR's branch is deleted (GitHub's docs,
+"Creating and deleting branches within your repository"; whether it is deleted is the repository's "Automatically delete
+head branches" or its author's click; on offstreetparking/core, which deletes them, #11571 merged at 17:41:45 on
+2026-12-14 and GitHub moved #11572 onto main at 17:41:48, `automatic_base_change_succeeded`), and CarbonLayer never
+changes a base itself; a stack whose PR is turned on before its stack has loaded waits for it (`ensureQueryData`), as
+the page takes such a PR for one alone until then; then for its own checks on the trunk, and so on up to this PR, PRs
+merged meanwhile skipped. A PR above never merges before one below it. For a PR in no native stack
+`pr.fetchStackReadiness` reads GitHub's verdict from its merge box (READY for CLEAN, HAS_HOOKS or UNSTABLE, else the
+box's status), as `stack_mergeability` is not known to answer for one; a draft reads DRAFT, in a stack or not. It goes
+by GitHub's own merge rules and has no time cap, and it also waits for every optional check to finish (one that fails
+does not hold it, as on GitHub; a stack's optional CodeQL run had still been going when one merged). On a head new since
+it last looked (a push, or its own rebase) it waits, too, for the checks the head before had to show up, since a
 pipeline GitHub starts through a webhook reports a moment later: for 10 minutes at most, as a workflow that skips the
 new head never does (`headChecks` on the merge, `notStarted` in `whatTheStackWaitsFor`). It waits through failing
 checks, missing reviews, a draft (until it is marked ready for review, ahead of its checks, as many workflows skip a
@@ -593,13 +603,15 @@ and a tab the worker opens to ask GitHub closes after each look, so an idle stac
 front. While it is under way the switch is on, with one line under it in place of GitHub's sentence: "CarbonLayer will
 merge this stack when it's ready." ("this pull request" for one PR), then what it waits on ("Waiting for checks · 3 of 4
 required passed.", "Waiting for #43 to be marked ready for review.", "This stack has conflicts that must be resolved.",
-"Waiting for GitHub to say #41 can merge (NOT_READY)."), led by "Rebasing the stack…" while it rebases and "Merging…"
-while it merges; the rows of the open PRs it merges read "will merge when ready", and the next step shows as ever; the
-page of every PR it merges shows the same, read from `storage.local`, and once merged the page says "Merged #50" for one
-PR, "Merged N PRs" for more. The switch turned off cancels it (nothing on GitHub to undo), another method merges the
-same PRs with it, and once it stopped the switch is off and the status card says why, with Dismiss. A PR alone, and a
-stack only Graphite's comment lists or only its branches make, ask GitHub's `enable_auto_merge` first, as a native stack
-asks its stack auto-merge.
+"Waiting for GitHub to say #41 can merge (NOT_READY)."; one at a time, the PR it merges next: "Waiting for #50's checks
+· 2 of 3 required passed.", "Waiting for GitHub to move #51 onto main."), led by "Rebasing the stack…" while it rebases
+and "Merging…" while it merges ("Merging #50…" one at a time); the rows of the open PRs it merges read "will merge when
+ready", and the next step shows as ever; the page of every PR it merges shows the same, read from `storage.local`, and
+once merged the page says "Merged #50" for one PR, "Merged N PRs" for more. The switch turned off cancels it (nothing on
+GitHub to undo), another method merges the same PRs with it, and once it stopped the switch is off and the status card
+says why, with Dismiss. A PR alone, and a PR on the trunk of a stack only Graphite's comment lists or only its branches
+make, ask GitHub's `enable_auto_merge` first, as a native stack asks its stack auto-merge; a PR off the trunk of such a
+stack does not, as GitHub's would merge it into the branch of the PR below it and leave that PR open.
 
 A native stack's branches: GitHub's merge box shows one section about them, the first that applies (module `MDN` in its
 bundle), which the merge box stage reads (`stackSection` in `mergeState`, `src/lib/github-web/merge-box.ts`, from the

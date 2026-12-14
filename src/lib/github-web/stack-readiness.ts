@@ -1,7 +1,8 @@
 // What merging a GitHub-native stack in the background waits on (src/lib/stack-merges.ts), read with the PR page's own
-// readers (pr-stages.ts): each merged PR's header (its state and head commit) and checks stages, GitHub's dynamic workflow
-// runs included, its own page_data/stack_mergeability, and the merge box stage of the PR the stack merges from. A PR in
-// no native stack, which "Merge when ready" merges alone, is read the same way but for GitHub's verdict (mergeVerdict).
+// readers (pr-stages.ts): each merged PR's header (its state, base branch and head commit) and checks stages, GitHub's
+// dynamic workflow runs included, its own page_data/stack_mergeability, and the merge box stage of the PR the stack
+// merges from. A PR in no native stack, which "Merge when ready" merges alone or one at a time, is read the same way but
+// for GitHub's verdict (mergeVerdict).
 
 import type { RepoRef, StackReadiness } from '../model';
 import type { MergeMethod } from '../rpc';
@@ -26,6 +27,7 @@ export async function stackReadiness({ repo, number, prs }: { repo: RepoRef; num
       return {
         number: pr,
         state: header.state,
+        baseRefName: header.baseRefName,
         headOid: header.headOid,
         ci: checks.ci,
         requiredCheckNames: checks.requiredCheckNames,

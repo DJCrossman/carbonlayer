@@ -615,11 +615,12 @@ export type SavedReply = z.infer<typeof savedReplySchema>;
 
 /**
  * What merging a GitHub-native stack waits on (src/lib/stack-merges.ts), as the PR page's own readers find it: for each PR
- * the merge merges, bottom first, its state, head commit, checks (and which are required), and GitHub's verdict on
- * merging it with the open PRs below it, its own `stack_mergeability` (`status`, its effectiveEntryStatus: READY when it
- * can; `mergeState`, its merge requirements' state: MERGEABLE, MERGEABLE_IF_STATUSES_PASS, …; each null where GitHub
- * gave none; for a PR in no native stack, merged alone, its merge box's instead; DRAFT for a draft); and what the merge
- * box of the PR the stack merges from says of it: its merge status and the section about the stack's branches.
+ * the merge merges, bottom first, its state, base branch (merging one at a time, the lowest open PR merges once it is on
+ * the trunk), head commit, checks (and which are required), and GitHub's verdict on merging it with the open PRs below
+ * it, its own `stack_mergeability` (`status`, its effectiveEntryStatus: READY when it can; `mergeState`, its merge
+ * requirements' state: MERGEABLE, MERGEABLE_IF_STATUSES_PASS, …; each null where GitHub gave none; for a PR in no native
+ * stack, merged alone or one at a time, its merge box's instead; DRAFT for a draft); and what the merge box of the PR
+ * the stack merges from says of it: its merge status and the section about the stack's branches.
  */
 export const stackReadinessSchema = z.object({
   mergeStatus: mergeStatusSchema,
@@ -628,6 +629,7 @@ export const stackReadinessSchema = z.object({
     z.object({
       number: z.number(),
       state: prSummarySchema.shape.state,
+      baseRefName: z.string(),
       headOid: z.string(),
       ci: ciSummarySchema,
       requiredCheckNames: z.array(z.string()),

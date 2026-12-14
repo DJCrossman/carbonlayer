@@ -17,8 +17,14 @@ import {
 
 const HOUR = 60 * 60_000;
 
+/** What `line` changes of a PR, by number: its checks, the build only and passed otherwise, and any other field. */
+type LineChanges = Record<number, Partial<StackReadiness['prs'][number]> & { checks?: CheckRunSummary[] }>;
+
 describe('whatTheStackWaitsFor', () => {
-  const waitsFor = (readiness: StackReadiness, options: Partial<{ heads: Record<string, string>; ignoreOptionalChecks: boolean; rebase: boolean; whenReady: boolean; notStarted: Record<string, string[]> }> = {}) =>
+  const waitsFor = (
+    readiness: StackReadiness,
+    options: Partial<{ heads: Record<string, string>; ignoreOptionalChecks: boolean; rebase: boolean; whenReady: boolean; notStarted: Record<string, string[]>; oneAtATime: { trunk: string } }> = {},
+  ) =>
     whatTheStackWaitsFor(readiness, { heads: { '41': 'h41', '42': 'h42' }, ignoreOptionalChecks: true, rebase: false, whenReady: false, ...options });
 
   it('merges once every required check has passed and GitHub says each PR can merge with those below it', () => {
@@ -143,6 +149,39 @@ describe('whatTheStackWaitsFor', () => {
     it('merges the PRs still open, whichever merged meanwhile', () => {
       const merged41 = { ...stack({ 41: [check('build', 'FAILURE')] }, { 41: { status: null, mergeState: null } }), prs: stack().prs.map((pr) => (pr.number === 41 ? { ...pr, state: 'MERGED' as const } : pr)) };
       expect(waitsFor(merged41, whenReady)).toEqual({ kind: 'merge' });
+    });
+
+    describe('one PR at a time, in a stack GitHub does not know', () => {
+      const oneAtATime = { whenReady: true, oneAtATime: { trunk: 'main' } } as const;
+
+      it('merges the lowest open PR once its checks pass and GitHub says it can merge, whatever those above it say', () => {
+        const above = line([50, 51], { 51: { checks: [check('build', 'PENDING')], verdict: { status: 'DRAFT', mergeState: null } } });
+        expect(waitsFor(above, oneAtATime)).toEqual({ kind: 'merge' });
+      });
+
+      it("waits for the lowest open PR's checks, naming it, while the one above it is ready", () => {
+        expect(waitsFor(line([50, 51], { 50: { checks: [check('build', 'PENDING')] } }), oneAtATime)).toEqual({ kind: 'checks', requiredPassed: 0, required: 1, optionalRunning: 0, number: 50 });
+        expect(waitsFor(line([50, 51], { 50: { verdict: { status: 'BLOCKED', mergeState: null } } }), oneAtATime)).toEqual({ kind: 'github', number: 50, status: 'BLOCKED' });
+      });
+
+      it('waits for GitHub to move the next PR onto the trunk once the one below it merged, then for its own checks', () => {
+        expect(waitsFor(line([50, 51], { 50: { state: 'MERGED' } }), oneAtATime)).toEqual({ kind: 'retarget', number: 51 });
+        const moved = line([50, 51], { 50: { state: 'MERGED' }, 51: { baseRefName: 'main', checks: [check('build', 'PENDING')] } });
+        expect(waitsFor(moved, oneAtATime)).toEqual({ kind: 'checks', requiredPassed: 0, required: 1, optionalRunning: 0, number: 51 });
+        expect(waitsFor(line([50, 51], { 50: { state: 'MERGED' }, 51: { baseRefName: 'main' } }), oneAtATime)).toEqual({ kind: 'merge' });
+      });
+
+      it("reads the merge box, the top PR's, only once the top PR is the lowest open one", () => {
+        expect(waitsFor({ ...line([50, 51]), mergeStatus: 'DIRTY' }, oneAtATime)).toEqual({ kind: 'merge' });
+        expect(waitsFor({ ...line([50, 51], { 50: { state: 'MERGED' }, 51: { baseRefName: 'main' } }), mergeStatus: 'DIRTY' }, oneAtATime)).toEqual({
+          kind: 'conflicts',
+          reason: 'This branch has conflicts that must be resolved',
+        });
+      });
+
+      it('stops on a closed PR anywhere in the stack', () => {
+        expect(waitsFor(line([50, 51, 52], { 52: { state: 'CLOSED' } }), oneAtATime)).toEqual({ kind: 'stop', reason: '#52 was closed meanwhile.' });
+      });
     });
   });
 });
@@ -518,7 +557,7 @@ describe('advanceStackMerge', () => {
       const alone = (checks: CheckRunSummary[], status: string): StackReadiness => ({
         mergeStatus: status === 'READY' ? 'CLEAN' : 'BLOCKED',
         stackSection: null,
-        prs: [{ number: 50, state: 'OPEN', headOid: 'h50', ci: { state: 'SUCCESS', checks, counts: { success: checks.length, failure: 0, pending: 0, other: 0 } }, requiredCheckNames: ['build'], verdict: { status, mergeState: null } }],
+        prs: [{ number: 50, state: 'OPEN', baseRefName: 'main', headOid: 'h50', ci: { state: 'SUCCESS', checks, counts: { success: checks.length, failure: 0, pending: 0, other: 0 } }, requiredCheckNames: ['build'], verdict: { status, mergeState: null } }],
       });
       let readiness = alone([check('build', 'PENDING')], 'BLOCKED');
       let state: PrStages['header']['state'] = 'OPEN';
@@ -601,6 +640,97 @@ describe('advanceStackMerge', () => {
       const blocked = stack({}, { 42: { status: 'NOT_READY', mergeState: 'BLOCKED' } });
       readiness = { ...blocked, prs: blocked.prs.map((pr) => (pr.number === 41 ? { ...pr, headOid: 'h41-pushed' } : pr)) };
       expect((await advanceStackMerge(same, github, START + 2 * HOUR)).step).toMatchObject({ for: { kind: 'github', number: 42 }, unchangedSince: START + 2 * HOUR });
+    });
+
+    describe('one PR at a time, in a stack GitHub does not know', () => {
+      /** Merging when ready #50 up to #51 or #52, one at a time into main. */
+      const armed = (upTo: 51 | 52, changes: Partial<StackMerge> = {}) =>
+        merge({ number: upTo, prs: LINE_PRS.filter(({ number }) => number <= upTo), expectedHeadOid: `h${upTo}`, whenReady: true, rebaseFirst: false, oneAtATime: true, ...changes });
+      /** GitHub for #50–#52: the stack as `readiness` says, each PR's header, and a merge that adds the PR to `merged`. */
+      const lineOnGitHub = (readiness: () => StackReadiness, merged: number[]) =>
+        gitHub({
+          'pr.fetchStackReadiness': () => readiness(),
+          'pr.fetchHeader': ({ number }) => header({ id: `PR_${number}`, number, headOid: `h${number}`, state: merged.includes(number) ? 'MERGED' : 'OPEN', nativeStack: null, stackSource: 'graphite-comment' }),
+          'pr.merge': ({ prId }) => {
+            merged.push(Number(prId.replace('PR_', '')));
+          },
+        });
+      const mergesAsked = (github: ReturnType<typeof lineOnGitHub>) => github.asked.filter(([method]) => method === 'pr.merge');
+
+      it('merges the lowest PR once its checks pass, then waits for GitHub to move the next onto the trunk and for its checks, and merges it', async () => {
+        const merged: number[] = [];
+        let readiness = line([50, 51], { 50: { checks: [check('build', 'PENDING')] } });
+        const github = lineOnGitHub(() => readiness, merged);
+        const checks50 = await advanceStackMerge(armed(51), github, START);
+        expect(checks50.step).toMatchObject({ kind: 'waiting', for: { kind: 'checks', requiredPassed: 0, required: 1, number: 50 } });
+        expect(mergesAsked(github)).toEqual([]);
+        readiness = line([50, 51]);
+        const merging50 = await advanceStackMerge(checks50, github, START + 30_000);
+        expect(merging50.step).toEqual({ kind: 'merging', sentAt: null, number: 50 });
+        const merged50 = await advanceStackMerge(merging50, github, START + 30_000);
+        expect(merged50.step).toEqual({ kind: 'waiting', for: null });
+        expect(merged).toEqual([50]);
+        // GitHub has not moved #51 onto main yet: it waits, merging nothing and changing no base.
+        readiness = line([50, 51], { 50: { state: 'MERGED' } });
+        const notMoved = await advanceStackMerge(merged50, github, START + 60_000);
+        expect(notMoved.step).toMatchObject({ kind: 'waiting', for: { kind: 'retarget', number: 51 } });
+        const stillNotMoved = await advanceStackMerge(notMoved, github, START + 90_000);
+        expect(stillNotMoved.step).toMatchObject({ kind: 'waiting', for: { kind: 'retarget', number: 51 } });
+        // Moved, its checks run again on main.
+        readiness = line([50, 51], { 50: { state: 'MERGED' }, 51: { baseRefName: 'main', checks: [check('build', 'PENDING')] } });
+        const checks51 = await advanceStackMerge(stillNotMoved, github, START + 120_000);
+        expect(checks51.step).toMatchObject({ kind: 'waiting', for: { kind: 'checks', requiredPassed: 0, required: 1, number: 51 } });
+        readiness = line([50, 51], { 50: { state: 'MERGED' }, 51: { baseRefName: 'main' } });
+        const merging51 = await advanceStackMerge(checks51, github, START + 150_000);
+        expect(merging51.step).toEqual({ kind: 'merging', sentAt: null, number: 51 });
+        expect((await advanceStackMerge(merging51, github, START + 150_000)).step).toEqual({ kind: 'merged' });
+        expect(mergesAsked(github)).toEqual([
+          ['pr.merge', { prId: 'PR_50', method: 'SQUASH', expectedHeadOid: 'h50' }],
+          ['pr.merge', { prId: 'PR_51', method: 'SQUASH', expectedHeadOid: 'h51' }],
+        ]);
+        expect(github.asked.map(([method]) => method)).not.toContain('pr.setAutoMerge');
+      });
+
+      it('merges three PRs bottom first, each once GitHub has moved it onto the trunk, and is done once the top one merged', async () => {
+        const merged: number[] = [];
+        // GitHub moves the PR above a merged one onto main at once, as it does once the merged branch is deleted.
+        const github = lineOnGitHub(() => {
+          const changes: LineChanges = {};
+          for (const number of merged) {
+            changes[number + 1] = { baseRefName: 'main' };
+            changes[number] = { state: 'MERGED' };
+          }
+          return line([50, 51, 52], changes);
+        }, merged);
+        const steps: string[] = [];
+        let next = armed(52);
+        for (let look = 0; isUnderWay(next) && look < 20; look += 1) {
+          next = await advanceStackMerge(next, github, START + look * 30_000);
+          steps.push(next.step.kind === 'merging' ? `merging #${next.step.number}` : next.step.kind);
+        }
+        expect(steps).toEqual(['merging #50', 'waiting', 'merging #51', 'waiting', 'merging #52', 'merged']);
+        expect(mergesAsked(github).map(([, args]) => args)).toEqual([
+          { prId: 'PR_50', method: 'SQUASH', expectedHeadOid: 'h50' },
+          { prId: 'PR_51', method: 'SQUASH', expectedHeadOid: 'h51' },
+          { prId: 'PR_52', method: 'SQUASH', expectedHeadOid: 'h52' },
+        ]);
+      });
+
+      it('skips a PR below that merged meanwhile, and looks at the stack again, rather than end, once a PR below merged', async () => {
+        const github = lineOnGitHub(() => line([50, 51, 52], { 50: { state: 'MERGED' }, 51: { baseRefName: 'main' } }), [50]);
+        expect((await advanceStackMerge(armed(52), github, START)).step).toEqual({ kind: 'merging', sentAt: null, number: 51 });
+        // A merge of #50 whose answer was lost, found merged.
+        expect((await advanceStackMerge(armed(52, { step: { kind: 'merging', sentAt: START, number: 50 } }), github, START + 30_000)).step).toEqual({ kind: 'waiting', for: null });
+      });
+
+      it('merges as one, from the top, a merge an earlier build stored, which does not merge one at a time', async () => {
+        const github = lineOnGitHub(() => line([50, 51]), []);
+        const older = merge({ number: 51, prs: LINE_PRS.slice(0, 2), expectedHeadOid: 'h51', whenReady: true, rebaseFirst: false });
+        const merging = await advanceStackMerge(older, github, START);
+        expect(merging.step).toEqual({ kind: 'merging', sentAt: null });
+        expect((await advanceStackMerge(merging, github, START)).step).toEqual({ kind: 'merged' });
+        expect(mergesAsked(github)).toEqual([['pr.merge', { prId: 'PR_51', method: 'SQUASH', expectedHeadOid: 'h51' }]]);
+      });
     });
   });
 
@@ -686,6 +816,29 @@ describe('mergeWhenReady', () => {
     expect(await mergeWhenReady('PR_50', ALONE, taken)).toBe('github');
     expect(taken.asked).toEqual([['PR_50', true, 'SQUASH']]);
     expect(taken.started).toEqual([]);
+  });
+
+  it('merges a PR off the trunk of a stack GitHub does not know itself, with the PRs below it, one at a time, never asking GitHub to auto-merge it into its base', async () => {
+    const ONE_AT_A_TIME: Pick<StackMergeRequest, 'repo' | 'number' | 'prs' | 'trunk' | 'method' | 'expectedHeadOid' | 'oneAtATime'> = {
+      repo: REPO,
+      number: 52,
+      prs: LINE_PRS,
+      trunk: 'main',
+      method: 'SQUASH',
+      expectedHeadOid: 'h52',
+      oneAtATime: true,
+    };
+    const page = source(async () => {});
+    expect(await mergeWhenReady('PR_52', ONE_AT_A_TIME, page)).toBe('carbonlayer');
+    expect(page.asked).toEqual([]);
+    expect(page.started).toEqual([{ ...ONE_AT_A_TIME, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true }]);
+    // Stopped by the reader's next change before it armed: nothing armed.
+    const stop = new AbortController();
+    const reason = new Error('Turned off');
+    stop.abort(reason);
+    const stopped = source(async () => {});
+    await expect(mergeWhenReady('PR_52', ONE_AT_A_TIME, stopped, { signal: stop.signal })).rejects.toBe(reason);
+    expect(stopped.started).toEqual([]);
   });
 
   it('asks again while GitHub finishes another stack operation, 2 s later, then 1.5 times as long after, saying so once, and leaves the stack to GitHub once it accepts', async () => {
@@ -843,6 +996,9 @@ describe('what the page and the background send each other and keep', () => {
       merge({ step: { kind: 'waiting', for: { kind: 'github', number: 41, status: 'NOT_READY' } } }),
       merge({ whenReady: true, step: { kind: 'waiting', for: { kind: 'stack-rebase' }, lookedAt: START, unchangedSince: START } }),
       merge({ whenReady: true, step: { kind: 'waiting', for: { kind: 'conflicts', reason: 'This stack has conflicts that must be resolved' }, lookedAt: START, unchangedSince: START } }),
+      merge({ number: 51, prs: LINE_PRS.slice(0, 2), whenReady: true, oneAtATime: true, step: { kind: 'waiting', for: { kind: 'retarget', number: 51 }, lookedAt: START, unchangedSince: START } }),
+      merge({ number: 51, prs: LINE_PRS.slice(0, 2), whenReady: true, oneAtATime: true, step: { kind: 'waiting', for: { kind: 'checks', requiredPassed: 0, required: 1, optionalRunning: 0, number: 50 } } }),
+      merge({ number: 51, prs: LINE_PRS.slice(0, 2), whenReady: true, oneAtATime: true, step: { kind: 'merging', sentAt: null, number: 50 } }),
     ];
     expect(stackMergesSchema.parse(JSON.parse(JSON.stringify(kept)))).toEqual(kept);
     expect(stackMergesSchema.safeParse([{ ...merge(), step: { kind: 'paused' } }]).success).toBe(false);
@@ -851,6 +1007,12 @@ describe('what the page and the background send each other and keep', () => {
 
 const START = Date.parse('2026-10-19T12:00:00Z');
 const REPO = { owner: 'acme', name: 'widgets' };
+/** #50, #51 and #52, a stack GitHub does not know (Graphite's comment), bottom first. */
+const LINE_PRS = [
+  { number: 50, title: 'Fix the receipt footer' },
+  { number: 51, title: 'Show the zone on the receipt' },
+  { number: 52, title: 'Print the receipt in the zone language' },
+];
 
 /** A stack merge of #41 and #42, from #42, just started, unless `changes` say otherwise. */
 function merge(changes: Partial<StackMerge> = {}): StackMerge {
@@ -886,6 +1048,7 @@ function stack(checks: Partial<Record<41 | 42, CheckRunSummary[]>> = {}, verdict
     return {
       number,
       state: 'OPEN' as const,
+      baseRefName: number === 41 ? 'main' : 'mona/parcs-client',
       headOid: `h${number}`,
       ci: { state: 'SUCCESS' as const, checks: own, counts: { success: own.length, failure: 0, pending: 0, other: 0 } },
       requiredCheckNames: required,
@@ -893,6 +1056,31 @@ function stack(checks: Partial<Record<41 | 42, CheckRunSummary[]>> = {}, verdict
     };
   };
   return { mergeStatus: 'CLEAN', stackSection: null, prs: [pr(41, ['build', 'lint']), pr(42, ['build', 'test'])] };
+}
+
+/**
+ * The open PRs `numbers` of a stack GitHub does not know, bottom first: the first on main and each other on the branch of
+ * the one below it, at heads h50…, its required "build" passed and its own merge box saying it can merge, unless
+ * `changes` say otherwise; the merge box read, the top PR's, says nothing in the way.
+ */
+function line(numbers: number[], changes: LineChanges = {}): StackReadiness {
+  return {
+    mergeStatus: 'CLEAN',
+    stackSection: null,
+    prs: numbers.map((number, index) => {
+      const { checks = [check('build', 'SUCCESS')], ...change } = changes[number] ?? {};
+      return {
+        number,
+        state: 'OPEN',
+        baseRefName: index === 0 ? 'main' : `mona/receipt-${numbers[index - 1]}`,
+        headOid: `h${number}`,
+        ci: { state: 'SUCCESS', checks, counts: { success: checks.length, failure: 0, pending: 0, other: 0 } },
+        requiredCheckNames: ['build'],
+        verdict: { status: 'READY', mergeState: null },
+        ...change,
+      };
+    }),
+  };
 }
 
 function check(name: string, state: CheckRunSummary['state'], description: string | null = null): CheckRunSummary {

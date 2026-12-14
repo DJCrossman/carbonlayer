@@ -340,8 +340,7 @@ function StatusCard({
       {/* CarbonLayer's own, in place of GitHub's auto-merge: who merges it, and where it is or what it waits on. */}
       {armed && (
         <p className="pr-muted side-checks-empty side-merge-when-ready">
-          {armed.step.kind === 'merging' ? 'Merging… ' : armed.step.kind === 'rebasing' ? 'Rebasing the stack… ' : ''}
-          CarbonLayer will merge {merging} when it's ready.{waitsOn && ` ${waitsOn}`}
+          {whatTheMergeIsDoing(armed)}CarbonLayer will merge {merging} when it's ready.{waitsOn && ` ${waitsOn}`}
         </p>
       )}
       {armed?.trouble && (
@@ -834,17 +833,20 @@ function StoppedMergeWhenReady({ merging, reason, onDismiss }: { merging: string
 }
 
 /**
- * What CarbonLayer's own "Merge when ready" waits on, as its line says it: the checks, a draft to be marked ready for
- * review, conflicts (in GitHub's words) or GitHub's verdict on a PR; nothing before its first look, or while it is not
- * waiting.
+ * What CarbonLayer's own "Merge when ready" waits on, as its line says it: the checks (merging one at a time, those of
+ * the PR it merges next), a draft to be marked ready for review, conflicts (in GitHub's words), GitHub's verdict on a PR,
+ * or, merging one at a time, GitHub moving the PR it merges next onto the trunk; nothing before its first look, or while
+ * it is not waiting.
  */
 function whatTheMergeWaitsOn(merge: StackMerge): string | null {
   const { step } = merge;
   if (step.kind !== 'waiting' || step.for === null) return null;
   const waiting = step.for;
   switch (waiting.kind) {
-    case 'checks':
-      return waiting.required > 0 ? `Waiting for checks · ${waiting.requiredPassed} of ${waiting.required} required passed.` : `Waiting for checks · ${waiting.optionalRunning} running.`;
+    case 'checks': {
+      const whose = waiting.number === undefined ? 'checks' : `#${waiting.number}'s checks`;
+      return waiting.required > 0 ? `Waiting for ${whose} · ${waiting.requiredPassed} of ${waiting.required} required passed.` : `Waiting for ${whose} · ${waiting.optionalRunning} running.`;
+    }
     case 'github':
       if (waiting.status === 'DRAFT') return `Waiting for #${waiting.number} to be marked ready for review.`;
       return `Waiting for GitHub to say #${waiting.number} can merge${waiting.status ? ` (${waiting.status})` : ''}.`;
@@ -852,5 +854,16 @@ function whatTheMergeWaitsOn(merge: StackMerge): string | null {
       return `${waiting.reason}.`;
     case 'stack-rebase':
       return 'Some branches in this stack have diverged and must be rebased.';
+    case 'retarget':
+      return `Waiting for GitHub to move #${waiting.number} onto ${merge.trunk}.`;
   }
+}
+
+/** What CarbonLayer's own "Merge when ready" is doing, ahead of its line: merging (one at a time, which PR), rebasing. */
+function whatTheMergeIsDoing(merge: StackMerge): string {
+  const { step } = merge;
+  if (step.kind === 'merging' && step.number !== undefined) return `Merging #${step.number}… `;
+  if (step.kind === 'merging') return 'Merging… ';
+  if (step.kind === 'rebasing') return 'Rebasing the stack… ';
+  return '';
 }

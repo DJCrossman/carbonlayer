@@ -4,11 +4,13 @@
 // (`pr.merge`, enqueue_stack DIRECT_MERGE from the PR at its top), but waits for nothing short of auto-merge: here,
 // CarbonLayer waits. The same runner merges a stack, or a PR alone, when it is ready ("Merge when ready", a stack merge
 // `whenReady`) wherever GitHub will not turn its own auto-merge on (mergeWhenReady): it waits as long as it takes,
-// through whatever its author can still fix. GitHub's stack merge takes a stack that is only behind its base as it is, so
-// CarbonLayer rebases one only where GitHub says it must be rebased, or, with the dialog's tick, behind its base too
-// (otherwise it would force-push every branch and run the checks again for nothing). A stack merge lives in storage.local
-// (STACK_MERGES), so a restarted worker or browser carries on with it, and moves a step at a time (advanceStackMerge),
-// asking GitHub through a github.com tab's content script.
+// through whatever its author can still fix; a stack GitHub does not know (Graphite's comment, or the branches) it
+// merges one PR at a time from the bottom, each into the trunk once GitHub has moved it there (`oneAtATime`). GitHub's
+// stack merge takes a stack that is only behind its base as it is, so CarbonLayer rebases one only where GitHub says it
+// must be rebased, or, with the dialog's tick, behind its base too (otherwise it would force-push every branch and run
+// the checks again for nothing). A stack merge lives in storage.local (STACK_MERGES), so a restarted worker or browser
+// carries on with it, and moves a step at a time (advanceStackMerge), asking GitHub through a github.com tab's content
+// script.
 
 import { z } from 'zod/mini';
 import { mergeMethodSchema, repoRefSchema, type StackReadiness } from './model';
@@ -45,8 +47,9 @@ export const NOT_READY_YET = {
  * GitHub's words, but for a merge GitHub is not ready for yet (isGitHubNotReadyYet), sent again at the next step for 10
  * minutes; a request that could not reach GitHub, or a read that failed, leaves it where it was, saying why
  * (`trouble`), for the next step to try again. Six hours after it started, a merge still waiting stops; one merging
- * when ready has no time cap, and looks at the stack less often the longer it has waited unchanged. A step with nothing
- * to do yet returns `merge` itself.
+ * when ready has no time cap, and looks at the stack less often the longer it has waited unchanged. Merging one at a time
+ * (`oneAtATime`), it merges the lowest open PR alone and then looks at the stack again, until the PR it merges from has
+ * merged. A step with nothing to do yet returns `merge` itself.
  */
 export async function advanceStackMerge(merge: StackMerge, github: GitHubThroughATab, now: number): Promise<StackMerge> {
   const { step } = merge;
@@ -81,14 +84,29 @@ export async function advanceStackMerge(merge: StackMerge, github: GitHubThrough
     const notStarted = Object.fromEntries(
       Object.entries(headChecks ?? {}).map(([number, { names, expected, since }]) => [number, now - since < 10 * 60_000 ? expected.filter((name) => !names.includes(name)) : []]),
     );
-    const waitsFor = whatTheStackWaitsFor(readiness, { heads, ignoreOptionalChecks: merge.ignoreOptionalChecks, rebase, whenReady: merge.whenReady, notStarted });
+    const waitsFor = whatTheStackWaitsFor(readiness, {
+      heads,
+      ignoreOptionalChecks: merge.ignoreOptionalChecks,
+      rebase,
+      whenReady: merge.whenReady,
+      notStarted,
+      ...(merge.oneAtATime && { oneAtATime: { trunk: merge.trunk } }),
+    });
     switch (waitsFor.kind) {
       case 'stop':
         return stop(waitsFor.reason);
       case 'rebase':
         return { ...merge, ...(headChecks && { headChecks }), trouble: null, step: { kind: 'rebasing', sent: false } };
       case 'merge':
-        return { ...merge, heads, ...(headChecks && { headChecks }), trouble: null, step: { kind: 'merging', sentAt: null } };
+        // One at a time, it merges the lowest open PR, the one whatTheStackWaitsFor found ready; with none left open, the
+        // PR it merges from, which the merging step then finds merged.
+        return {
+          ...merge,
+          heads,
+          ...(headChecks && { headChecks }),
+          trouble: null,
+          step: { kind: 'merging', sentAt: null, ...(merge.oneAtATime && { number: readiness.prs.find((pr) => pr.state === 'OPEN')?.number ?? merge.number }) },
+        };
       default: {
         if (!merge.whenReady) return { ...merge, heads, trouble: null, step: { kind: 'waiting', for: waitsFor } };
         // Since when the stack has waited for the same thing at the same heads, which paces the next look (below).
@@ -136,27 +154,31 @@ export async function advanceStackMerge(merge: StackMerge, github: GitHubThrough
         return decide(await github.ask('pr.fetchStackReadiness', { ...pull, prs: merge.prs.map((pr) => pr.number) }), false);
       }
       case 'merging': {
-        const header = await github.ask('pr.fetchHeader', pull);
-        if (header.state === 'MERGED') return { ...merge, trouble: null, step: { kind: 'merged' } };
+        // One at a time, the PR it merges now (`step.number`); else the one the stack merges from. Below that one, the PR
+        // merged leaves the next to merge: it looks at the stack again.
+        const merging = { ...pull, number: step.number ?? merge.number };
+        const onceMerged: StackMerge['step'] = merging.number === merge.number ? { kind: 'merged' } : { kind: 'waiting', for: null };
+        const header = await github.ask('pr.fetchHeader', merging);
+        if (header.state === 'MERGED') return { ...merge, trouble: null, step: onceMerged };
         if (step.sentAt === null) {
           // GitHub's merge has no head guard; `pr.merge` checks the head is still the one waited for.
-          const expectedHeadOid = merge.heads?.[String(merge.number)] ?? merge.expectedHeadOid;
+          const expectedHeadOid = merge.heads?.[String(merging.number)] ?? merge.expectedHeadOid;
           try {
             await github.ask('pr.merge', { prId: header.id, method: merge.method, expectedHeadOid, ...(merge.commit && { commit: merge.commit }) });
           } catch (error) {
             if (!(error instanceof UnansweredRequest)) {
               // Pushed to since it looked, merging when ready looks at the stack again: only GitHub's own refusal stops it.
-              if (merge.whenReady && (await github.ask('pr.fetchHeader', pull)).headOid !== expectedHeadOid) return { ...merge, trouble: null, step: { kind: 'waiting', for: null } };
+              if (merge.whenReady && (await github.ask('pr.fetchHeader', merging)).headOid !== expectedHeadOid) return { ...merge, trouble: null, step: { kind: 'waiting', for: null } };
               // GitHub not ready yet merged nothing, so the merge is not sent (`sentAt` stays null) and goes again at the
               // next step, for 10 minutes from GitHub's first such refusal, as GitHub merges a stack in moments otherwise.
               const notReadySince = step.notReadySince ?? now;
-              if (isGitHubNotReadyYet(error) && now - notReadySince < 10 * 60_000) return { ...merge, trouble: error.message, step: { kind: 'merging', sentAt: null, notReadySince } };
+              if (isGitHubNotReadyYet(error) && now - notReadySince < 10 * 60_000) return { ...merge, trouble: error.message, step: { kind: 'merging', sentAt: null, notReadySince, number: step.number } };
               return stop(error instanceof Error ? error.message : String(error));
             }
-            return { ...merge, trouble: error.message, step: error.reachedTab ? { kind: 'merging', sentAt: now } : step };
+            return { ...merge, trouble: error.message, step: error.reachedTab ? { kind: 'merging', sentAt: now, number: step.number } : step };
           }
-          const after = await github.ask('pr.fetchHeader', pull);
-          return { ...merge, trouble: null, step: after.state === 'MERGED' ? { kind: 'merged' } : { kind: 'merging', sentAt: now } };
+          const after = await github.ask('pr.fetchHeader', merging);
+          return { ...merge, trouble: null, step: after.state === 'MERGED' ? onceMerged : { kind: 'merging', sentAt: now, number: step.number } };
         }
         // GitHub merges a stack in moments, or says why it cannot; ten minutes without either needs a person.
         if (now - step.sentAt > 10 * 60_000) return stop('GitHub had not merged the stack 10 minutes after CarbonLayer asked it to. See the pull request on GitHub.');
@@ -185,6 +207,9 @@ export async function advanceStackMerge(merge: StackMerge, github: GitHubThrough
  * waits for every optional check to finish, though one that fails does not hold it, and for the checks a PR's head
  * before had to show up on a new head (`notStarted`, by PR number): a pipeline GitHub starts through a webhook reports
  * a moment after the push. It merges the PRs still open, whichever merged meanwhile, and only a closed PR stops it.
+ * Merging one at a time (`oneAtATime`), only the lowest open PR is looked at, its own verdict standing for the merge box
+ * of the PR the stack merges from until it is that PR: it waits until GitHub has moved it onto the trunk, then for its
+ * own checks and verdict, and the PRs above it wait their turn.
  */
 export function whatTheStackWaitsFor(
   readiness: StackReadiness,
@@ -194,18 +219,29 @@ export function whatTheStackWaitsFor(
     rebase,
     whenReady,
     notStarted = {},
-  }: { heads: Record<string, string>; ignoreOptionalChecks: boolean; rebase: boolean; whenReady: boolean; notStarted?: Record<string, string[]> },
+    oneAtATime,
+  }: { heads: Record<string, string>; ignoreOptionalChecks: boolean; rebase: boolean; whenReady: boolean; notStarted?: Record<string, string[]>; oneAtATime?: { trunk: string } },
 ): StackWait | { kind: 'merge' } | { kind: 'rebase' } | { kind: 'stop'; reason: string } {
-  const prs = whenReady ? readiness.prs.filter((pr) => pr.state !== 'MERGED') : readiness.prs;
-  const gone = prs.find((pr) => pr.state !== 'OPEN');
+  const open = whenReady ? readiness.prs.filter((pr) => pr.state !== 'MERGED') : readiness.prs;
+  const gone = open.find((pr) => pr.state !== 'OPEN');
   if (gone) return { kind: 'stop', reason: `#${gone.number} was ${gone.state === 'MERGED' ? 'merged' : 'closed'} meanwhile.` };
-  const pushedTo = whenReady ? undefined : prs.find((pr) => (heads[String(pr.number)] ?? pr.headOid) !== pr.headOid);
+  const pushedTo = whenReady ? undefined : open.find((pr) => (heads[String(pr.number)] ?? pr.headOid) !== pr.headOid);
   if (pushedTo) return { kind: 'stop', reason: `New commits were pushed to #${pushedTo.number} since the merge started. Review them, then merge again.` };
+  // One at a time, the lowest open PR merges next, into the trunk alone. Once the PR below it has merged, GitHub moves it
+  // from that PR's branch onto the trunk when the branch is deleted (GitHub's docs, "Creating and deleting branches
+  // within your repository"; whether the branch is deleted is the repository's setting, or its author's click): until
+  // then it waits, rather than merge into a branch already merged, and changes no base itself.
+  const lowest = open[0];
+  if (oneAtATime && lowest && lowest.baseRefName !== oneAtATime.trunk) return { kind: 'retarget', number: lowest.number };
+  const prs = oneAtATime ? open.slice(0, 1) : open;
   // GitHub's merge box sections about the stack's branches, in its words. Conflicts stop the dialog's merge; merging
-  // when ready waits until they are resolved, as its author may resolve them any time.
+  // when ready waits until they are resolved, as its author may resolve them any time. The merge box is that of the PR
+  // the stack merges from, the last of its PRs: one at a time, it says nothing of a PR below it, whose own verdict (its
+  // merge box's status) holds it instead.
   const conflicts = (reason: string): StackWait | { kind: 'stop'; reason: string } => (whenReady ? { kind: 'conflicts', reason } : { kind: 'stop', reason });
-  const section = readiness.stackSection?.kind;
-  if (section === 'current-conflicts' || readiness.mergeStatus === 'DIRTY') return conflicts('This branch has conflicts that must be resolved');
+  const box = !oneAtATime || lowest?.number === readiness.prs.at(-1)?.number ? readiness : null;
+  const section = box?.stackSection?.kind;
+  if (section === 'current-conflicts' || box?.mergeStatus === 'DIRTY') return conflicts('This branch has conflicts that must be resolved');
   if (section === 'conflicts') return conflicts('This stack has conflicts that must be resolved');
   if (section === 'rebase-required' || (rebase && section === 'rebase-optional')) return { kind: 'rebase' };
 
@@ -235,7 +271,7 @@ export function whatTheStackWaitsFor(
   if (draft) return { kind: 'github', number: draft.number, status: draft.verdict.status };
   const missing = prs.reduce((count, pr) => count + (notStarted[String(pr.number)]?.length ?? 0), 0);
   if (requiredPassed < required || optionalRunning > 0 || missing > 0) {
-    return { kind: 'checks', requiredPassed, required, optionalRunning, ...(missing > 0 && { notStarted: missing }) };
+    return { kind: 'checks', requiredPassed, required, optionalRunning, ...(missing > 0 && { notStarted: missing }), ...(oneAtATime && lowest && { number: lowest.number }) };
   }
   const notReady = prs.find(({ verdict }) => verdict.status !== 'READY' || (verdict.mergeState !== null && verdict.mergeState !== 'MERGEABLE'));
   if (notReady) return { kind: 'github', number: notReady.number, status: notReady.verdict.status };
@@ -249,25 +285,32 @@ export function isUnderWay(merge: StackMerge): boolean {
 
 /**
  * Turns "Merge when ready" on for a PR, merging `merging`: in a GitHub-native stack its open PRs from the bottom
- * through this one, else this PR alone. GitHub's own auto-merge first (`pr.setAutoMerge`, its stack auto-merge in a
- * native stack). Where GitHub refuses it as not ready yet (isGitHubNotReadyYet), as while it finishes another operation
- * on the stack ("Another stack operation is in progress. Please try again."), it is asked again (askUntilGitHubIsReady)
- * for 3 minutes from that first refusal (`onBusy`, in GitHub's words). Where GitHub will not turn it on, whatever it
- * answers (a draft, a PR that can merge now, the stack's branches, a PR below not ready, a repository without stack
- * auto-merge, GitHub still not ready after those 3 minutes), CarbonLayer merges it when it is ready instead, in the
- * background: a stack merge `whenReady`, which goes by GitHub's own merge rules and also waits for every optional check
- * to finish (one that fails does not hold it, as on GitHub), rebases the stack before it merges only where GitHub says
- * it must be rebased (whatTheStackWaitsFor), and merges with the commit GitHub proposes then. So the switch stays on
- * whatever state the PR and its stack are in: it is remembered, which does not mean it will merge. `signal` stops it
- * asking, before a request and while it waits, rejecting with its reason and arming nothing. Resolves with who will
- * merge it.
+ * through this one; in a stack GitHub does not know, those too where this PR is not on the trunk, one at a time
+ * (`oneAtATime`); else this PR alone. One at a time, CarbonLayer merges them itself at once: GitHub's auto-merge would
+ * merge this PR into its base, the branch of the PR below it, and leave those below open. Otherwise GitHub's own
+ * auto-merge first (`pr.setAutoMerge`, its stack auto-merge in a native stack). Where GitHub refuses it as not ready
+ * yet (isGitHubNotReadyYet), as while it finishes another operation on the stack ("Another stack operation is in
+ * progress. Please try again."), it is asked again (askUntilGitHubIsReady) for 3 minutes from that first refusal
+ * (`onBusy`, in GitHub's words). Where GitHub will not turn it on, whatever it answers (a draft, a PR that can merge
+ * now, the stack's branches, a PR below not ready, a repository without stack auto-merge, GitHub still not ready after
+ * those 3 minutes), CarbonLayer merges it when it is ready instead, in the background: a stack merge `whenReady`, which
+ * goes by GitHub's own merge rules and also waits for every optional check to finish (one that fails does not hold it,
+ * as on GitHub), rebases the stack before it merges only where GitHub says it must be rebased (whatTheStackWaitsFor),
+ * and merges with the commit GitHub proposes then. So the switch stays on whatever state the PR and its stack are in:
+ * it is remembered, which does not mean it will merge. `signal` stops it asking, before a request and while it waits,
+ * rejecting with its reason and arming nothing. Resolves with who will merge it.
  */
 export async function mergeWhenReady(
   prId: string,
-  merging: Pick<StackMergeRequest, 'repo' | 'number' | 'prs' | 'trunk' | 'method' | 'expectedHeadOid'>,
+  merging: Pick<StackMergeRequest, 'repo' | 'number' | 'prs' | 'trunk' | 'method' | 'expectedHeadOid' | 'oneAtATime'>,
   source: { setAutoMerge(prId: string, enabled: boolean, method: MergeMethod): Promise<void>; startStackMerge(request: StackMergeRequest): Promise<void> },
   { signal, onBusy }: { signal?: AbortSignal; onBusy?: (refusal: string) => void } = {},
 ): Promise<'github' | 'carbonlayer'> {
+  if (merging.oneAtATime) {
+    signal?.throwIfAborted();
+    await source.startStackMerge({ ...merging, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true });
+    return 'carbonlayer';
+  }
   // On offstreetparking/core (2026-11-25) GitHub refused it right after a PR below merged and every branch of the
   // stack was force-pushed, and took the same request less than two minutes later with checks still running: what it
   // waits for is another stack operation, not the checks. Which operation held it is UNVERIFIED.
@@ -349,17 +392,25 @@ export class UnansweredRequest extends Error {
 
 /**
  * What GitHub is still to say before the stack can merge: its checks so far, or the first PR GitHub has not said can
- * merge (a draft's status DRAFT); merging when ready, also conflicts, in GitHub's words. A merge an earlier build
- * stored while merging when ready may wait for a rebase of the stack (`stack-rebase`): this build rebases it at its
- * next look instead, and still reads it, as stack merges with one it cannot read are forgotten whole (readStackMerges
- * in entrypoints/background.ts).
+ * merge (a draft's status DRAFT); merging when ready, also conflicts, in GitHub's words, and merging one at a time, the
+ * lowest open PR's move onto the trunk (`retarget`). A merge an earlier build stored while merging when ready may wait
+ * for a rebase of the stack (`stack-rebase`): this build rebases it at its next look instead, and still reads it, as
+ * stack merges with one it cannot read are forgotten whole (readStackMerges in entrypoints/background.ts).
  */
 const stackWaitSchema = z.discriminatedUnion('kind', [
-  /** `notStarted`: merging when ready, the checks the PRs' heads before had that their new heads do not show yet. */
-  z.object({ kind: z.literal('checks'), requiredPassed: z.number(), required: z.number(), optionalRunning: z.number(), notStarted: z.optional(z.number()) }),
+  /**
+   * `notStarted`: merging when ready, the checks the PRs' heads before had that their new heads do not show yet.
+   * `number`: merging one at a time, the PR whose checks they are, the lowest open one; absent, those of every PR.
+   */
+  z.object({ kind: z.literal('checks'), requiredPassed: z.number(), required: z.number(), optionalRunning: z.number(), notStarted: z.optional(z.number()), number: z.optional(z.number()) }),
   z.object({ kind: z.literal('github'), number: z.number(), status: z.nullable(z.string()) }),
   z.object({ kind: z.literal('conflicts'), reason: z.string() }),
   z.object({ kind: z.literal('stack-rebase') }),
+  /**
+   * Merging one at a time, the lowest open PR, still on the branch of a PR merged below it, until GitHub moves it onto
+   * the trunk.
+   */
+  z.object({ kind: z.literal('retarget'), number: z.number() }),
 ]);
 
 export type StackWait = z.infer<typeof stackWaitSchema>;
@@ -404,6 +455,13 @@ export const stackMergeRequestSchema = z.object({
    * or a rebase or merge GitHub refused.
    */
   whenReady: z.boolean(),
+  /**
+   * Merging when ready a PR of a stack GitHub does not know (Graphite's comment, or the branches) that is not on the
+   * trunk: `prs` merge one at a time, the lowest open one first, each into the trunk once GitHub has moved it there, by
+   * its own checks and GitHub's verdict on it alone (whatTheStackWaitsFor). Absent in a merge that merges as one, and in
+   * those an earlier build stored.
+   */
+  oneAtATime: z.optional(z.literal(true)),
 });
 
 export type StackMergeRequest = z.infer<typeof stackMergeRequestSchema>;
@@ -428,9 +486,10 @@ export const stackMergeSchema = z.extend(stackMergeRequestSchema, {
     z.object({ kind: z.literal('waiting'), for: z.nullable(stackWaitSchema), lookedAt: z.optional(z.number()), unchangedSince: z.optional(z.number()) }),
     /**
      * `sentAt` once GitHub has been asked to merge (or may have been); `notReadySince` from GitHub's first refusal of the
-     * merge as not ready yet (isGitHubNotReadyYet), absent until then.
+     * merge as not ready yet (isGitHubNotReadyYet), absent until then; `number`, merging one at a time, the PR it merges,
+     * else absent: the stack merges from `number`.
      */
-    z.object({ kind: z.literal('merging'), sentAt: z.nullable(z.number()), notReadySince: z.optional(z.number()) }),
+    z.object({ kind: z.literal('merging'), sentAt: z.nullable(z.number()), notReadySince: z.optional(z.number()), number: z.optional(z.number()) }),
     z.object({ kind: z.literal('merged') }),
     z.object({ kind: z.literal('stopped'), reason: z.string() }),
   ]),

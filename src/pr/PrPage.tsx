@@ -3,6 +3,7 @@
 // header first, then each part as its stage arrives, each with its own skeleton. Each mutation is shown optimistically
 // where that matters (viewed, resolved, draft, auto-merge, reactions) and then reloads the stages it changed; an edited
 // comment keeps its edit box until GitHub has the edit and its stage has loaded again.
+import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { postToParent } from '../app/bridge';
@@ -34,7 +35,7 @@ import { LabelsCard } from './Labels';
 import { MergeStackDialog } from './MergeStackDialog';
 import { nextActionFor, stackToMerge, type NextAction } from './next-action';
 import { followLink, goToPr, openOnGitHub } from './navigation';
-import { prDetailFrom, usePrPageData, type PrPageData } from './page-data';
+import { prDetailFrom, prStageQuery, usePrPageData, type PrPageData } from './page-data';
 import { MarkdownPreview, MentionList, SavedReplyList, StageError, Staged, StatePill, type CommentBox } from './primitives';
 import { PrReactions, Reactions, type ChangedReactions } from './Reactions';
 import { ReviewComposer, type ReviewEvent } from './ReviewComposer';
@@ -110,6 +111,7 @@ function PrView({
   lines: Extract<AppRoute, { page: 'pr' }>['lines'];
 }) {
   const [edits, setEdits] = useState((): PendingEdits => ({ viewed: {}, resolved: {}, isDraft: null, autoMerge: null, reactions: {} }));
+  const queryClient = useQueryClient();
   const pr = useMemo(() => optimisticPr(prDetailFrom(header, data), edits), [header, data, edits]);
   const files = useFileReview(pr);
   const checkReruns = useCheckReruns(pr, source, () => reload(STAGES_A_WRITE_CHANGES['pr.rerunFailedJobs']));
@@ -363,19 +365,20 @@ function PrView({
   /**
    * "Merge when ready" turned on or off, or its method changed: GitHub's auto-merge, as GitHub's merge box sets it.
    * Where GitHub will not turn it on, whatever it answers, CarbonLayer merges the PR (in a GitHub-native stack, the
-   * stack up to it) when it is ready instead (mergeWhenReady), so the switch stays on; turning that off cancels it,
-   * with nothing on GitHub to undo, and another method merges the same PRs with it. While GitHub refuses to turn it on
-   * as not ready yet (askUntilGitHubIsReady), as while it finishes another stack operation, CarbonLayer asks it again
-   * with the switch on, in a stack or out of one, saying so once, and the switch can be changed meanwhile: that, or
-   * leaving the page, stops it asking.
+   * stack up to it) when it is ready instead (mergeWhenReady), so the switch stays on; in a stack GitHub does not know,
+   * a PR off the trunk has it at once, without GitHub, for it and the PRs below it, one at a time. Turning that off
+   * cancels it, with nothing on GitHub to undo, and another method merges the same PRs with it. While GitHub refuses to
+   * turn it on as not ready yet (askUntilGitHubIsReady), as while it finishes another stack operation, CarbonLayer asks
+   * it again with the switch on, in a stack or out of one, saying so once, and the switch can be changed meanwhile:
+   * that, or leaving the page, stops it asking.
    */
   async function setMergeWhenReady(enabled: boolean, method: MergeMethod): Promise<boolean> {
     const before = autoMergeChange.current;
     before?.stop.abort();
     if (mergingWhenReady) {
-      const { repo, number, prs, trunk, expectedHeadOid, ignoreOptionalChecks, rebaseFirst } = mergingWhenReady;
+      const { repo, number, prs, trunk, expectedHeadOid, ignoreOptionalChecks, rebaseFirst, oneAtATime } = mergingWhenReady;
       try {
-        if (enabled) await source.startStackMerge({ repo, number, prs, trunk, method, expectedHeadOid, ignoreOptionalChecks, rebaseFirst, whenReady: true });
+        if (enabled) await source.startStackMerge({ repo, number, prs, trunk, method, expectedHeadOid, ignoreOptionalChecks, rebaseFirst, whenReady: true, ...(oneAtATime && { oneAtATime }) });
         else await source.dropStackMerge(mergingWhenReady.id);
         return true;
       } catch (reason) {
@@ -410,18 +413,24 @@ function PrView({
         if (!enabled) return source.setAutoMerge(pr.id, false, method);
         try {
           // In a native stack the open PRs from its bottom through this one, which GitHub's stack auto-merge would
-          // cover; any other PR merges alone, into its own base, as its Merge does.
-          const native = pr.stack.source === 'native';
-          const merging = native ? pr.stack.entries.slice(0, pr.stack.currentIndex + 1).filter((entry) => entry.state === 'OPEN') : [pr];
+          // cover; in a stack GitHub does not know, those PRs too where this one is not on the trunk, merged one at a
+          // time from the lowest (mergeWhenReady); any other PR merges alone, into its own base, as its Merge does.
+          // Read from the stack itself, waiting for it where the page has not loaded it yet: until then the page takes the
+          // PR for one alone, and a stack GitHub does not know would be merged into the branch below (core#11576).
+          const { stack } = await queryClient.ensureQueryData(prStageQuery(source, pr.repo, pr.number, 'stack'));
+          const native = stack.source === 'native';
+          const oneAtATime = (stack.source === 'graphite-comment' || stack.source === 'branches') && pr.baseRefName !== stack.trunk;
+          const merging = native || oneAtATime ? stack.entries.slice(0, stack.currentIndex + 1).filter((entry) => entry.state === 'OPEN') : [pr];
           const by = await mergeWhenReady(
             pr.id,
             {
               repo: pr.repo,
               number: pr.number,
               prs: merging.map(({ number, title }) => ({ number, title })),
-              trunk: native ? pr.stack.trunk : pr.baseRefName,
+              trunk: native || oneAtATime ? stack.trunk : pr.baseRefName,
               method,
               expectedHeadOid: pr.headOid,
+              ...(oneAtATime && { oneAtATime }),
             },
             source,
             { signal: change.stop.signal, onBusy: notReady },
