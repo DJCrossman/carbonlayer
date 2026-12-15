@@ -34,7 +34,7 @@ import { usePrKeybindings } from './keybindings';
 import { LabelsCard } from './Labels';
 import { MergeStackDialog } from './MergeStackDialog';
 import { nextActionFor, stackToMerge, type NextAction } from './next-action';
-import { followLink, goToPr, openOnGitHub } from './navigation';
+import { followLink, goToPr, openInNewTab, openOnGitHub } from './navigation';
 import { prDetailFrom, prStageQuery, usePrPageData, type PrPageData } from './page-data';
 import { MarkdownPreview, MentionList, SavedReplyList, StageError, Staged, StatePill, type CommentBox } from './primitives';
 import { PrReactions, Reactions, type ChangedReactions } from './Reactions';
@@ -1228,6 +1228,17 @@ function PrActions({
             >
               <Icon name="link-external" size={14} />
               Copy link
+            </button>
+            {/* The PR on Graphite's own site (app.graphite.com/github/pr/<owner>/<repo>/<number>), in a new tab. */}
+            <button
+              role="menuitem"
+              onClick={() => {
+                onMenuOpenChange(false);
+                openInNewTab(`https://app.graphite.com/github/pr/${pr.repo.owner}/${pr.repo.name}/${pr.number}`);
+              }}
+            >
+              <Icon name="stack" size={14} />
+              Open in Graphite
             </button>
             {/* As GitHub's "Close pull request": closed at once, without merging; last, apart from the rest. */}
             {pr.state === 'OPEN' && pr.viewerCanUpdate && (
