@@ -12,10 +12,10 @@ import type { DataSource, ReviewThreadDraft } from '../app/data-source';
 import { fileAnchor, type AppRoute } from '../app/routes';
 import { useSettings } from '../app/use-settings';
 import { SIGNED_OUT } from '../lib/github-web/session';
-import type { ChangedFile, PrDetail, PrStage, PrStages, ReactionContent } from '../lib/model';
+import type { ChangedFile, PrDetail, PrStage, PrStages, ReactionContent, StackEntry } from '../lib/model';
 import { STAGES_A_WRITE_CHANGES, type MergeCommit, type MergeMethod } from '../lib/rpc';
 import type { Settings } from '../lib/settings';
-import { NOT_READY_YET, askUntilGitHubIsReady, isUnderWay, mergeWhenReady, type StackMerge, type StackMergeRequest } from '../lib/stack-merges';
+import { NOT_READY_YET, askUntilGitHubIsReady, isUnderWay, mergeWhenReady, mergesLeftWithout, type StackMerge, type StackMergeRequest } from '../lib/stack-merges';
 import { Avatar } from '../ui/Avatar';
 import { Button } from '../ui/Button';
 import { Icon } from '../ui/Icon';
@@ -33,6 +33,7 @@ import { FilesSection, useFileReview } from './Files';
 import { usePrKeybindings } from './keybindings';
 import { LabelsCard } from './Labels';
 import { MergeStackDialog } from './MergeStackDialog';
+import { MergeWhenReadyDialog } from './MergeWhenReadyDialog';
 import { nextActionFor, stackToMerge, type NextAction } from './next-action';
 import { followLink, goToPr, openInNewTab, openOnGitHub } from './navigation';
 import { prDetailFrom, prStageQuery, usePrPageData, type PrPageData } from './page-data';
@@ -178,21 +179,26 @@ function PrView({
   // merges this PR where the merge controls are.
   const backgroundMerges = useBackgroundMerges(source, pr, reload);
   const backgroundMerge = backgroundMerges.find((merge) => merge.prs.some(({ number }) => number === pr.number)) ?? null;
-  // CarbonLayer's own "Merge when ready", armed where GitHub would not turn its auto-merge on: it marks the rows of the
-  // open PRs it will merge, as GitHub's merge box marks those its stack auto-merge covers.
+  // CarbonLayer's own "Merge when ready" for this PR, armed where GitHub would not turn its auto-merge on.
   const mergingWhenReady = backgroundMerge?.whenReady && isUnderWay(backgroundMerge) ? backgroundMerge : null;
-  const stack = useMemo(
-    () =>
-      mergingWhenReady
-        ? {
-            ...pr.stack,
-            entries: pr.stack.entries.map((entry) =>
-              entry.state === 'OPEN' && mergingWhenReady.prs.some(({ number }) => number === entry.number) ? { ...entry, willMergeWhenReady: true } : entry,
-            ),
-          }
-        : pr.stack,
-    [pr.stack, mergingWhenReady],
-  );
+  // Each PR's own, this one's and the others' in the repository: they mark the rows of the open PRs they will merge, as
+  // GitHub's merge box marks those its stack auto-merge covers.
+  const stack = useMemo(() => {
+    const armed = backgroundMerges.filter((merge) => merge.whenReady && isUnderWay(merge));
+    if (armed.length === 0) return pr.stack;
+    return {
+      ...pr.stack,
+      entries: pr.stack.entries.map((entry) =>
+        entry.state === 'OPEN' && armed.some((merge) => merge.prs.some(({ number }) => number === entry.number)) ? { ...entry, willMergeWhenReady: true } : entry,
+      ),
+    };
+  }, [pr.stack, backgroundMerges]);
+  // "Merge when ready" turned on above open PRs asks whether they merge when ready too (MergeWhenReadyDialog); `answer`
+  // settles with the choice, null for none.
+  const [askingWhatMerges, setAskingWhatMerges] = useState<{
+    prs: Array<{ number: number; title: string; mergingWhenReady: boolean }>;
+    answer: (withBelow: boolean | null) => void;
+  } | null>(null);
   useLinkedComment(comment, pr, data, files.revealThread);
   const linkedFile = useLinkedFile(file, lines, pr.files);
 
@@ -363,14 +369,22 @@ function PrView({
   }
 
   /**
-   * "Merge when ready" turned on or off, or its method changed: GitHub's auto-merge, as GitHub's merge box sets it.
-   * Where GitHub will not turn it on, whatever it answers, CarbonLayer merges the PR (in a GitHub-native stack, the
-   * stack up to it) when it is ready instead (mergeWhenReady), so the switch stays on; in a stack GitHub does not know,
-   * a PR off the trunk has it at once, without GitHub, for it and the PRs below it, one at a time. Turning that off
-   * cancels it, with nothing on GitHub to undo, and another method merges the same PRs with it. While GitHub refuses to
-   * turn it on as not ready yet (askUntilGitHubIsReady), as while it finishes another stack operation, CarbonLayer asks
-   * it again with the switch on, in a stack or out of one, saying so once, and the switch can be changed meanwhile:
-   * that, or leaving the page, stops it asking.
+   * "Merge when ready" turned on or off, or its method changed, for this PR, as on Graphite each PR's is its own. Turned on
+   * from off where open PRs sit below it on its line, the viewer first says whether they merge when ready too
+   * (MergeWhenReadyDialog); Cancel leaves it off. With them, in a GitHub-native stack, GitHub's stack auto-merge from this
+   * PR, which covers it and them; in a stack GitHub does not know, each of them not merging when ready already, then this
+   * one, merges when ready alone. Without them, this PR alone: in a native stack, CarbonLayer's own, once those below have
+   * merged, as GitHub's stack auto-merge would merge them with it. Alone, a PR asks GitHub's auto-merge first, as GitHub's
+   * merge box sets it, and where GitHub will not turn it on, whatever it answers, CarbonLayer merges it when it is ready
+   * instead (mergeWhenReady), so the switch stays on; one off the trunk of a stack GitHub does not know has CarbonLayer's at
+   * once, which waits until GitHub has moved it onto the trunk. Turned off, it goes off for this PR alone: CarbonLayer's
+   * own for it is cancelled, with nothing on GitHub to undo, and one an earlier build armed for several PRs carries on for
+   * the others (mergesLeftWithout); GitHub's is turned off from it, and where GitHub's stack auto-merge covered the open PR
+   * right below it, turned on again from that one (GitHub's confirm says that replaces the stack's selections), while the
+   * open PRs above it that it covered, which GitHub's cannot cover without this one, merge when ready alone. Another
+   * method merges the same PRs with it. While GitHub refuses to turn it on as not ready yet (askUntilGitHubIsReady), as
+   * while it finishes another stack operation, CarbonLayer asks it again with the switch on, in a stack or out of one,
+   * saying so once, and the switch can be changed meanwhile: that, or leaving the page, stops it asking.
    */
   async function setMergeWhenReady(enabled: boolean, method: MergeMethod): Promise<boolean> {
     const before = autoMergeChange.current;
@@ -379,11 +393,36 @@ function PrView({
       const { repo, number, prs, trunk, expectedHeadOid, ignoreOptionalChecks, rebaseFirst, oneAtATime } = mergingWhenReady;
       try {
         if (enabled) await source.startStackMerge({ repo, number, prs, trunk, method, expectedHeadOid, ignoreOptionalChecks, rebaseFirst, whenReady: true, ...(oneAtATime && { oneAtATime }) });
-        else await source.dropStackMerge(mergingWhenReady.id);
+        else if (prs.length === 1) await source.dropStackMerge(mergingWhenReady.id);
+        // Each replaces the merge it was part of (startStackMerge in entrypoints/background.ts), not the one before it.
+        else for (const request of mergesLeftWithout(mergingWhenReady, pr.number)) await source.startStackMerge(request);
         return true;
       } catch (reason) {
         showToast(`Could not change Merge when ready: ${reason instanceof Error ? reason.message : String(reason)}`, 'danger');
         return false;
+      }
+    }
+    // The PRs of the repository merging when ready already: those GitHub's stack auto-merge covers, as this PR's merge box
+    // marks them, which marks this one too where it was turned on from a PR above it, and CarbonLayer's own.
+    const autoMergeRange = data.mergeBox.value?.autoMergeRange ?? [];
+    const alreadyMerging = new Set([...autoMergeRange, ...backgroundMerges.filter((merge) => merge.whenReady && isUnderWay(merge)).flatMap((merge) => merge.prs.map(({ number }) => number))]);
+    let withBelow = true;
+    if (enabled && pr.autoMerge === null && !autoMergeRange.includes(pr.number)) {
+      let below: StackEntry[];
+      try {
+        const { stack: loaded } = await queryClient.ensureQueryData(prStageQuery(source, pr.repo, pr.number, 'stack'));
+        below = loaded.entries.slice(0, loaded.currentIndex).filter((entry) => entry.state === 'OPEN');
+      } catch (reason) {
+        showToast(`Could not change Merge when ready: ${reason instanceof Error ? reason.message : String(reason)}`, 'danger');
+        return false;
+      }
+      if (below.length > 0) {
+        const { promise, resolve } = Promise.withResolvers<boolean | null>();
+        setAskingWhatMerges({ prs: below.map(({ number, title }) => ({ number, title, mergingWhenReady: alreadyMerging.has(number) })), answer: resolve });
+        const answer = await promise;
+        setAskingWhatMerges(null);
+        if (answer === null) return false;
+        withBelow = answer;
       }
     }
     // Another method for an auto-merge already on: turned off, then on again with it.
@@ -410,24 +449,91 @@ function PrView({
         // GitHub to turn off, and GitHub's own page never sends that.
         if (!enabled && before?.stopped) return;
         if (switching) await source.setAutoMerge(pr.id, false, method);
-        if (!enabled) return source.setAutoMerge(pr.id, false, method);
         try {
-          // In a native stack the open PRs from its bottom through this one, which GitHub's stack auto-merge would
-          // cover; in a stack GitHub does not know, those PRs too where this one is not on the trunk, merged one at a
-          // time from the lowest (mergeWhenReady); any other PR merges alone, into its own base, as its Merge does.
+          if (!enabled) {
+            await source.setAutoMerge(pr.id, false, method);
+            // What GitHub's disable_auto_merge from this PR does to the rest of its stack auto-merge is UNVERIFIED
+            // (docs/research/github-web-mutations.md), so what stays on is set again from what the merge box marked.
+            if (autoMergeRange.length === 0) return;
+            const { stack } = await queryClient.ensureQueryData(prStageQuery(source, pr.repo, pr.number, 'stack'));
+            const below = stack.entries[stack.currentIndex - 1];
+            if (below?.state === 'OPEN' && autoMergeRange.includes(below.number)) {
+              // The content script writes only to a PR whose page it has loaded: the header of the PR below, asked again.
+              const { id, headOid } = await queryClient.fetchQuery({ ...prStageQuery(source, pr.repo, below.number, 'header'), staleTime: 0 });
+              await mergeWhenReady(
+                id,
+                {
+                  repo: pr.repo,
+                  number: below.number,
+                  prs: stack.entries.slice(0, stack.currentIndex).flatMap(({ number, title, state }) => (state === 'OPEN' ? [{ number, title }] : [])),
+                  trunk: stack.trunk,
+                  method,
+                  expectedHeadOid: headOid,
+                },
+                source,
+                { signal: change.stop.signal, onBusy: notReady },
+              );
+            }
+            for (const above of stack.entries.slice(stack.currentIndex + 1).filter((entry) => entry.state === 'OPEN' && autoMergeRange.includes(entry.number))) {
+              const prs = [{ number: above.number, title: above.title }];
+              await mergeWhenReady(above.id, { repo: pr.repo, number: above.number, prs, trunk: stack.trunk, method, oneAtATime: true }, source, { signal: change.stop.signal });
+            }
+            return;
+          }
           // Read from the stack itself, waiting for it where the page has not loaded it yet: until then the page takes the
           // PR for one alone, and a stack GitHub does not know would be merged into the branch below (core#11576).
           const { stack } = await queryClient.ensureQueryData(prStageQuery(source, pr.repo, pr.number, 'stack'));
-          const native = stack.source === 'native';
+          const below = stack.entries.slice(0, stack.currentIndex).filter((entry) => entry.state === 'OPEN');
+          if (stack.source === 'native') {
+            // With the PRs below, GitHub's stack auto-merge from this PR, which covers them; without them, CarbonLayer's own
+            // for this PR alone, once they have merged and this one is the lowest (mergeWhenReady).
+            const alone = !withBelow && below.length > 0;
+            const by = await mergeWhenReady(
+              pr.id,
+              {
+                repo: pr.repo,
+                number: pr.number,
+                prs: (alone ? [pr] : [...below, pr]).map(({ number, title }) => ({ number, title })),
+                trunk: stack.trunk,
+                method,
+                expectedHeadOid: pr.headOid,
+                ...(alone && { oneAtATime: true }),
+              },
+              source,
+              { signal: change.stop.signal, onBusy: notReady },
+            );
+            // CarbonLayer's own shows from the merge the background keeps, not as GitHub's auto-merge.
+            if (by === 'carbonlayer') setEdits((current) => ({ ...current, autoMerge: null }));
+            return;
+          }
+          // Elsewhere each PR merges when ready alone, the PRs below this one first where they merge too, but for those
+          // merging when ready already: one on the trunk as a PR alone, into its own base, as its Merge does; one off the
+          // trunk of a stack GitHub does not know by CarbonLayer, once GitHub has moved it onto the trunk (mergeWhenReady).
+          for (const entry of withBelow ? below.filter(({ number }) => !alreadyMerging.has(number)) : []) {
+            const prs = [{ number: entry.number, title: entry.title }];
+            // Off the trunk as the stack lists it, it asks GitHub nothing. Else where its page says, the stack listing some
+            // PRs without their base (''), and by its page's id, as the content script writes only to a PR whose page it
+            // has loaded: its header, asked again.
+            if (entry.baseRefName !== '' && entry.baseRefName !== stack.trunk) {
+              await mergeWhenReady(entry.id, { repo: pr.repo, number: entry.number, prs, trunk: stack.trunk, method, oneAtATime: true }, source, { signal: change.stop.signal });
+              continue;
+            }
+            const { id, headOid, baseRefName } = await queryClient.fetchQuery({ ...prStageQuery(source, pr.repo, entry.number, 'header'), staleTime: 0 });
+            await mergeWhenReady(
+              id,
+              { repo: pr.repo, number: entry.number, prs, trunk: stack.trunk, method, expectedHeadOid: headOid, ...(baseRefName !== stack.trunk && { oneAtATime: true }) },
+              source,
+              { signal: change.stop.signal, onBusy: notReady },
+            );
+          }
           const oneAtATime = (stack.source === 'graphite-comment' || stack.source === 'branches') && pr.baseRefName !== stack.trunk;
-          const merging = native || oneAtATime ? stack.entries.slice(0, stack.currentIndex + 1).filter((entry) => entry.state === 'OPEN') : [pr];
           const by = await mergeWhenReady(
             pr.id,
             {
               repo: pr.repo,
               number: pr.number,
-              prs: merging.map(({ number, title }) => ({ number, title })),
-              trunk: native || oneAtATime ? stack.trunk : pr.baseRefName,
+              prs: [{ number: pr.number, title: pr.title }],
+              trunk: oneAtATime ? stack.trunk : pr.baseRefName,
               method,
               expectedHeadOid: pr.headOid,
               ...(oneAtATime && { oneAtATime }),
@@ -435,7 +541,6 @@ function PrView({
             source,
             { signal: change.stop.signal, onBusy: notReady },
           );
-          // CarbonLayer's own shows from the merge the background keeps, not as GitHub's auto-merge.
           if (by === 'carbonlayer') setEdits((current) => ({ ...current, autoMerge: null }));
         } catch (reason) {
           // Stopped by the reader's next change, or by leaving the page: neither a failure nor anything to undo.
@@ -873,6 +978,7 @@ function PrView({
             onClose={() => setMergingStack(null)}
           />
         )}
+        {askingWhatMerges && <MergeWhenReadyDialog prs={askingWhatMerges.prs} onChoose={askingWhatMerges.answer} onClose={() => askingWhatMerges.answer(null)} />}
         <ToastHost />
       </div>
     </PrReactions>
@@ -1455,23 +1561,40 @@ function useLinkedFile(anchor: string | undefined, lines: Extract<AppRoute, { pa
 /**
  * The stack merges CarbonLayer runs in the background in the PR's repository (src/lib/stack-merges.ts), under way or
  * stopped. Once the one that merges this PR has rebased the stack, the page loads again what that changed; once it has
- * merged it, what the merge changed, and a toast says so.
+ * merged it, what the merge changed, and a toast says so; once another PR's own in its stack has merged, what that
+ * merge changed here, quietly.
  */
 function useBackgroundMerges(source: DataSource, pr: PrDetail, reload: (stages: readonly PrStage[]) => Promise<void>): StackMerge[] {
   const [merges, setMerges] = useState<StackMerge[]>([]);
   const latestReload = useRef(reload);
   latestReload.current = reload;
+  const latestStack = useRef(pr.stack);
+  latestStack.current = pr.stack;
   const { owner, name } = pr.repo;
   const { number } = pr;
   useEffect(() => {
     // What the page showed before each change, to tell what the change did; undefined before the first.
     let shown: StackMerge | null | undefined;
+    // Each merge in the repository by id as the page last saw it, merged or not.
+    let seen = new Map<string, boolean>();
     return source.watchStackMerges((all) => {
       const inRepository = all.filter((candidate) => candidate.repo.owner === owner && candidate.repo.name === name);
       const before = shown;
       const next = inRepository.find((candidate) => candidate.prs.some((entry) => entry.number === number)) ?? null;
       shown = next;
+      const seenBefore = seen;
+      seen = new Map(inRepository.map((candidate) => [candidate.id, candidate.step.kind === 'merged']));
       setMerges(inRepository);
+      // Another PR's own merge in this stack has merged: this PR's base, the stack's rows and what this PR's own waits on
+      // may have changed with it.
+      const mergedInStack = inRepository.some(
+        (candidate) =>
+          candidate.id !== next?.id &&
+          candidate.step.kind === 'merged' &&
+          seenBefore.get(candidate.id) === false &&
+          candidate.prs.some((merged) => latestStack.current.entries.some((entry) => entry.number === merged.number)),
+      );
+      if (mergedInStack) latestReload.current(STAGES_A_WRITE_CHANGES['pr.merge']).catch(() => {});
       if (!before || !next || before.id !== next.id || before.step.kind === next.step.kind) return;
       if (next.step.kind === 'merged') {
         // A PR "Merge when ready" merged alone says so as its Merge does.

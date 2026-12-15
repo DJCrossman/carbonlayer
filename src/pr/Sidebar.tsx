@@ -195,8 +195,10 @@ function StatusCard({
   const armed = ownMergeWhenReady && isUnderWay(ownMergeWhenReady) ? ownMergeWhenReady : null;
   // What CarbonLayer's own merges, as its line says it, and what it waits on.
   const merging = ownMergeWhenReady && ownMergeWhenReady.prs.length > 1 ? 'this stack' : 'this pull request';
-  const waitsOn = armed && whatTheMergeWaitsOn(armed);
-  const on = pr.autoMerge !== null || armed !== null;
+  const waitsOn = armed && whatTheMergeWaitsOn(armed, pr.stack);
+  // This PR's own state: GitHub's auto-merge on it, or GitHub's stack auto-merge turned on from a PR above it, which its
+  // merge box marks it in; else CarbonLayer's own for it.
+  const on = pr.autoMerge !== null || pr.stack.entries[pr.stack.currentIndex]?.willMergeWhenReady === true || armed !== null;
   const method = armed?.method ?? pr.autoMerge?.method ?? picked;
   const methods = pr.allowedMergeMethods.length > 0 ? pr.allowedMergeMethods : (['SQUASH', 'MERGE', 'REBASE'] as const);
   // Who merged or closed it comes from the last such event in the timeline.
@@ -835,10 +837,11 @@ function StoppedMergeWhenReady({ merging, reason, onDismiss }: { merging: string
 /**
  * What CarbonLayer's own "Merge when ready" waits on, as its line says it: the checks (merging one at a time, those of
  * the PR it merges next), a draft to be marked ready for review, conflicts (in GitHub's words), GitHub's verdict on a PR,
- * or, merging one at a time, GitHub moving the PR it merges next onto the trunk; nothing before its first look, or while
- * it is not waiting.
+ * or, merging one at a time, the PR right below the one it merges next to merge, while the stack shows it open and it is
+ * not one this merge merges, then GitHub moving that one onto the trunk; nothing before its first look, or while it is
+ * not waiting.
  */
-function whatTheMergeWaitsOn(merge: StackMerge): string | null {
+function whatTheMergeWaitsOn(merge: StackMerge, stack: PrDetail['stack']): string | null {
   const { step } = merge;
   if (step.kind !== 'waiting' || step.for === null) return null;
   const waiting = step.for;
@@ -854,8 +857,12 @@ function whatTheMergeWaitsOn(merge: StackMerge): string | null {
       return `${waiting.reason}.`;
     case 'stack-rebase':
       return 'Some branches in this stack have diverged and must be rebased.';
-    case 'retarget':
+    case 'retarget': {
+      // One it merges itself has merged already: it waits on the lowest open PR it merges.
+      const below = stack.entries[stack.entries.findIndex((entry) => entry.number === waiting.number) - 1];
+      if (below?.state === 'OPEN' && !merge.prs.some(({ number }) => number === below.number)) return `Waiting for #${below.number} to merge.`;
       return `Waiting for GitHub to move #${waiting.number} onto ${merge.trunk}.`;
+    }
   }
 }
 

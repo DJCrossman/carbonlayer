@@ -65,12 +65,17 @@ No Relay / persisted-query ids and, reactions aside, no `authenticity_token` are
    checks are not what it refuses. Which operation held the lock (the restack's pushes, GitHub's retarget or the enqueue
    before) is UNVERIFIED; CarbonLayer asks again (ARCHITECTURE.md). Only `enable_auto_merge` remains for a PR alone.
    Off is `disable_auto_merge`, no body, in a stack too (the stack's section sends it, analytics
-   `stacks_direct_merge_section.disable_auto_merge`). Before confirming, a stack's confirm says "Auto-merge will be
-   enabled for the following pull requests. This will replace any existing auto-merge selections in the stack." over the
-   stack's entries up to this one that are neither merged nor queued; once on, the merge box says "This pull request and N
-   other(s) in the stack will automatically merge when they all meet the merge requirements." (N: the other entries
-   `isInAutoMergeRange`), as each such entry's "Auto-merge enabled" popover in the stack list does. Routes (module `UTz`):
-   `enqueueStack: "enqueue_stack"`, `enableAutoMerge: "enable_auto_merge"`, `disableAutoMerge: "disable_auto_merge"`.
+   `stacks_direct_merge_section.disable_auto_merge`). What it does to the rest of a stack's auto-merge is UNVERIFIED:
+   sent from the PR it was turned on from, whether the open PRs below stay covered; sent from a PR below that one,
+   whether that one and the PRs above stay covered. CarbonLayer turns it off for one PR alone (ARCHITECTURE.md, "Merge
+   when ready") by turning it on again from the PR right below, where the merge box had that one covered, as GitHub's
+   confirm says a stack's auto-merge replaces the selections before it. Before confirming, a stack's confirm says
+   "Auto-merge will be enabled for the following pull requests. This will replace any existing auto-merge selections in
+   the stack." over the stack's entries up to this one that are neither merged nor queued; once on, the merge box says
+   "This pull request and N other(s) in the stack will automatically merge when they all meet the merge requirements."
+   (N: the other entries `isInAutoMergeRange`), as each such entry's "Auto-merge enabled" popover in the stack list
+   does. Routes (module `UTz`): `enqueueStack: "enqueue_stack"`,
+   `enableAutoMerge: "enable_auto_merge"`, `disableAutoMerge: "disable_auto_merge"`.
    Leave queue: `POST P/dequeue_pull_request`. Native stacks: `POST
    P/enqueue_stack` with `{ mergeAction: "DIRECT_MERGE", mergeMethod, commitTitle, commitMessage, authorEmail?,
    bypassRules: "true"|"false" }` | `{ mergeAction: "MERGE_QUEUE" }` | `{ mergeAction: "AUTO_MERGE", … }` →

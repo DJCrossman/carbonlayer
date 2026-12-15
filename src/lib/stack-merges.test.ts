@@ -7,6 +7,7 @@ import {
   askUntilGitHubIsReady,
   isUnderWay,
   mergeWhenReady,
+  mergesLeftWithout,
   stackMergeMessage,
   stackMergesSchema,
   whatTheStackWaitsFor,
@@ -646,10 +647,13 @@ describe('advanceStackMerge', () => {
       /** Merging when ready #50 up to #51 or #52, one at a time into main. */
       const armed = (upTo: 51 | 52, changes: Partial<StackMerge> = {}) =>
         merge({ number: upTo, prs: LINE_PRS.filter(({ number }) => number <= upTo), expectedHeadOid: `h${upTo}`, whenReady: true, rebaseFirst: false, oneAtATime: true, ...changes });
-      /** GitHub for #50–#52: the stack as `readiness` says, each PR's header, and a merge that adds the PR to `merged`. */
-      const lineOnGitHub = (readiness: () => StackReadiness, merged: number[]) =>
+      /**
+       * GitHub for #50–#52: the stack as `readiness` says for the PRs asked, each PR's header, and a merge that adds the PR
+       * to `merged`.
+       */
+      const lineOnGitHub = (readiness: (prs: number[]) => StackReadiness, merged: number[]) =>
         gitHub({
-          'pr.fetchStackReadiness': () => readiness(),
+          'pr.fetchStackReadiness': ({ prs }) => readiness(prs),
           'pr.fetchHeader': ({ number }) => header({ id: `PR_${number}`, number, headOid: `h${number}`, state: merged.includes(number) ? 'MERGED' : 'OPEN', nativeStack: null, stackSource: 'graphite-comment' }),
           'pr.merge': ({ prId }) => {
             merged.push(Number(prId.replace('PR_', '')));
@@ -721,6 +725,102 @@ describe('advanceStackMerge', () => {
         expect((await advanceStackMerge(armed(52), github, START)).step).toEqual({ kind: 'merging', sentAt: null, number: 51 });
         // A merge of #50 whose answer was lost, found merged.
         expect((await advanceStackMerge(armed(52, { step: { kind: 'merging', sentAt: START, number: 50 } }), github, START + 30_000)).step).toEqual({ kind: 'waiting', for: null });
+      });
+
+      describe('each PR its own merge', () => {
+        /** #50 on main and #51 above it as GitHub has them: #50 merged once in `merged`, #51 on main once `moved`. */
+        const onGitHub = (merged: number[], state: { moved: boolean; checks51?: CheckRunSummary[]; checks50?: CheckRunSummary[] }) =>
+          lineOnGitHub((prs) => {
+            const changes: LineChanges = {
+              50: { ...(merged.includes(50) && { state: 'MERGED' }), ...(state.checks50 && { checks: state.checks50 }) },
+              51: { ...(state.moved && { baseRefName: 'main' }), ...(state.checks51 && { checks: state.checks51 }) },
+            };
+            const whole = line([50, 51], changes);
+            return { ...whole, prs: whole.prs.filter((pr) => prs.includes(pr.number)) };
+          }, merged);
+        /** "Merge when ready" for #50 alone, on main, as a PR alone has it where GitHub's auto-merge refused it. */
+        const alone50 = merge({ id: 'm-50', number: 50, prs: LINE_PRS.slice(0, 1), expectedHeadOid: 'h50', whenReady: true, rebaseFirst: false });
+        /** "Merge when ready" for #51 alone, armed from its own page (or, without `expectedHeadOid`, from a PR above it). */
+        const alone51 = (changes: Partial<StackMerge> = {}) =>
+          merge({ id: 'm-51', number: 51, prs: LINE_PRS.slice(1, 2), expectedHeadOid: 'h51', whenReady: true, rebaseFirst: false, oneAtATime: true, ...changes });
+
+        it('merges this PR and the one below it, each armed alone, bottom first: the upper once GitHub has moved it onto the trunk', async () => {
+          const merged: number[] = [];
+          const state: { moved: boolean; checks50?: CheckRunSummary[]; checks51?: CheckRunSummary[] } = { moved: false, checks50: [check('build', 'PENDING')] };
+          const github = onGitHub(merged, state);
+          let lower = await advanceStackMerge(alone50, github, START);
+          let upper = await advanceStackMerge(alone51(), github, START);
+          expect(lower.step).toMatchObject({ kind: 'waiting', for: { kind: 'checks', requiredPassed: 0, required: 1 } });
+          expect(upper.step).toMatchObject({ kind: 'waiting', for: { kind: 'retarget', number: 51 } });
+          state.checks50 = undefined;
+          lower = await advanceStackMerge(lower, github, START + 30_000);
+          expect(lower.step).toEqual({ kind: 'merging', sentAt: null });
+          expect((await advanceStackMerge(lower, github, START + 30_000)).step).toEqual({ kind: 'merged' });
+          // #50 merged, GitHub has not moved #51 onto main yet: it waits, merging nothing.
+          upper = await advanceStackMerge(upper, github, START + 60_000);
+          expect(upper.step).toMatchObject({ kind: 'waiting', for: { kind: 'retarget', number: 51 } });
+          state.moved = true;
+          state.checks51 = [check('build', 'PENDING')];
+          upper = await advanceStackMerge(upper, github, START + 90_000);
+          expect(upper.step).toMatchObject({ kind: 'waiting', for: { kind: 'checks', requiredPassed: 0, required: 1, number: 51 } });
+          state.checks51 = undefined;
+          upper = await advanceStackMerge(upper, github, START + 120_000);
+          expect(upper.step).toEqual({ kind: 'merging', sentAt: null, number: 51 });
+          expect((await advanceStackMerge(upper, github, START + 120_000)).step).toEqual({ kind: 'merged' });
+          expect(mergesAsked(github).map(([, args]) => args)).toEqual([
+            { prId: 'PR_50', method: 'SQUASH', expectedHeadOid: 'h50' },
+            { prId: 'PR_51', method: 'SQUASH', expectedHeadOid: 'h51' },
+          ]);
+        });
+
+        it('waits, merging nothing, for the open PR below a PR armed alone to merge by other means and GitHub to move it onto the trunk', async () => {
+          const merged: number[] = [];
+          const state = { moved: false };
+          const github = onGitHub(merged, state);
+          let upper = alone51({ expectedHeadOid: undefined });
+          for (const look of [0, 1, 2]) {
+            upper = await advanceStackMerge(upper, github, START + look * HOUR);
+            expect(upper.step).toMatchObject({ kind: 'waiting', for: { kind: 'retarget', number: 51 } });
+          }
+          expect(github.asked.filter(([method]) => method === 'pr.fetchStackReadiness').map(([, args]) => args)).toEqual(Array(3).fill({ repo: REPO, number: 51, prs: [51] }));
+          // Merged on GitHub, by its author, say; then moved onto main.
+          merged.push(50);
+          state.moved = true;
+          upper = await advanceStackMerge(upper, github, START + 3 * HOUR);
+          expect(upper.step).toEqual({ kind: 'merging', sentAt: null, number: 51 });
+          // Armed from the page of a PR above it, it merges the head it last looked at.
+          expect(upper.heads).toEqual({ 51: 'h51' });
+          expect((await advanceStackMerge(upper, github, START + 3 * HOUR)).step).toEqual({ kind: 'merged' });
+          expect(mergesAsked(github)).toEqual([['pr.merge', { prId: 'PR_51', method: 'SQUASH', expectedHeadOid: 'h51' }]]);
+        });
+
+        it('looks at its PR again before merging where it has no head to merge, armed from a PR above it before its first look', async () => {
+          const github = onGitHub([50], { moved: true });
+          const merging = alone51({ expectedHeadOid: undefined, step: { kind: 'merging', sentAt: null, number: 51 } });
+          expect((await advanceStackMerge(merging, github, START)).step).toEqual({ kind: 'waiting', for: null });
+          expect(mergesAsked(github)).toEqual([]);
+        });
+
+        it("merges a native stack's PR armed alone through `pr.merge` (GitHub's stack merge of it alone) once the PRs below it merged and it is on the trunk", async () => {
+          let readiness: StackReadiness = { ...stack(), prs: stack().prs.filter((pr) => pr.number === 42) };
+          const merged: number[] = [];
+          const github = gitHub({
+            'pr.fetchStackReadiness': () => readiness,
+            'pr.fetchHeader': ({ number }) => header({ id: `PR_${number}`, number, headOid: `h${number}`, state: merged.includes(number) ? 'MERGED' : 'OPEN' }),
+            'pr.merge': () => {
+              merged.push(42);
+            },
+          });
+          let alone = merge({ number: 42, prs: merge().prs.slice(1), whenReady: true, rebaseFirst: false, oneAtATime: true });
+          alone = await advanceStackMerge(alone, github, START);
+          expect(alone.step).toMatchObject({ kind: 'waiting', for: { kind: 'retarget', number: 42 } });
+          // #41 merged by GitHub's stack auto-merge from it, say, and GitHub moved #42 onto main: #42 is the lowest open PR.
+          readiness = { ...readiness, prs: readiness.prs.map((pr) => ({ ...pr, baseRefName: 'main' })) };
+          alone = await advanceStackMerge(alone, github, START + 30_000);
+          expect(alone.step).toEqual({ kind: 'merging', sentAt: null, number: 42 });
+          expect((await advanceStackMerge(alone, github, START + 30_000)).step).toEqual({ kind: 'merged' });
+          expect(github.asked.filter(([method]) => method === 'pr.merge')).toEqual([['pr.merge', { prId: 'PR_42', method: 'SQUASH', expectedHeadOid: 'h42' }]]);
+        });
       });
 
       it('merges as one, from the top, a merge an earlier build stored, which does not merge one at a time', async () => {
@@ -920,6 +1020,46 @@ describe('mergeWhenReady', () => {
   });
 });
 
+describe('mergesLeftWithout', () => {
+  /** What a merge left without `number` asks for, in short: the PRs, from which, the head expected, one at a time or not. */
+  const left = (from: StackMerge, number: number) =>
+    mergesLeftWithout(from, number).map(({ prs, number: top, expectedHeadOid, oneAtATime, whenReady }) => ({ prs: prs.map((pr) => pr.number), top, expectedHeadOid, oneAtATime, whenReady }));
+  /** One an earlier build armed for #50–#52 from #52, one at a time, which has looked at them. */
+  const olderOneAtATime = merge({ number: 52, prs: LINE_PRS, expectedHeadOid: 'h52', whenReady: true, oneAtATime: true, heads: { 50: 'h50', 51: 'h51', 52: 'h52' } });
+  /** CarbonLayer's own for a native stack #41–#43 from #43, merged as one, which has looked at them. */
+  const native = merge({
+    number: 43,
+    prs: [...merge().prs, { number: 43, title: 'Show the zone on the receipt' }],
+    expectedHeadOid: 'h43',
+    whenReady: true,
+    heads: { 41: 'h41', 42: 'h42', 43: 'h43' },
+  });
+
+  it('merges the other PRs of an older merge one at a time as it did, turned off for its top, the head last seen expected of the new top', () => {
+    expect(left(olderOneAtATime, 52)).toEqual([{ prs: [50, 51], top: 51, expectedHeadOid: 'h51', oneAtATime: true, whenReady: true }]);
+  });
+
+  it('keeps the PRs above one turned off in the middle of an older merge one at a time, to wait until it has merged by other means', () => {
+    expect(left(olderOneAtATime, 51)).toEqual([{ prs: [50, 52], top: 52, expectedHeadOid: 'h52', oneAtATime: true, whenReady: true }]);
+  });
+
+  it("keeps a native stack's merge as one for the PRs below the one turned off, from the PR right below it, and merges those above it one at a time", () => {
+    expect(left(native, 43)).toEqual([{ prs: [41, 42], top: 42, expectedHeadOid: 'h42', oneAtATime: undefined, whenReady: true }]);
+    expect(left(native, 42)).toEqual([
+      { prs: [41], top: 41, expectedHeadOid: 'h41', oneAtATime: undefined, whenReady: true },
+      { prs: [43], top: 43, expectedHeadOid: 'h43', oneAtATime: true, whenReady: true },
+    ]);
+    expect(left(native, 41)).toEqual([{ prs: [42, 43], top: 43, expectedHeadOid: 'h43', oneAtATime: true, whenReady: true }]);
+  });
+
+  it('expects no head of a new top it has not looked at yet, and keeps the method and options it had', () => {
+    const unseen = merge({ number: 52, prs: LINE_PRS, expectedHeadOid: 'h52', whenReady: true, oneAtATime: true, method: 'REBASE', ignoreOptionalChecks: false });
+    expect(mergesLeftWithout(unseen, 52)).toEqual([
+      { repo: REPO, number: 51, prs: LINE_PRS.slice(0, 2), trunk: 'main', method: 'REBASE', ignoreOptionalChecks: false, rebaseFirst: true, whenReady: true, oneAtATime: true },
+    ]);
+  });
+});
+
 describe('askUntilGitHubIsReady', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -999,6 +1139,8 @@ describe('what the page and the background send each other and keep', () => {
       merge({ number: 51, prs: LINE_PRS.slice(0, 2), whenReady: true, oneAtATime: true, step: { kind: 'waiting', for: { kind: 'retarget', number: 51 }, lookedAt: START, unchangedSince: START } }),
       merge({ number: 51, prs: LINE_PRS.slice(0, 2), whenReady: true, oneAtATime: true, step: { kind: 'waiting', for: { kind: 'checks', requiredPassed: 0, required: 1, optionalRunning: 0, number: 50 } } }),
       merge({ number: 51, prs: LINE_PRS.slice(0, 2), whenReady: true, oneAtATime: true, step: { kind: 'merging', sentAt: null, number: 50 } }),
+      // Each PR's own, one armed from the page of a PR above it, whose head the viewer did not see.
+      merge({ number: 51, prs: LINE_PRS.slice(1, 2), expectedHeadOid: undefined, whenReady: true, oneAtATime: true, step: { kind: 'waiting', for: { kind: 'retarget', number: 51 }, lookedAt: START, unchangedSince: START } }),
     ];
     expect(stackMergesSchema.parse(JSON.parse(JSON.stringify(kept)))).toEqual(kept);
     expect(stackMergesSchema.safeParse([{ ...merge(), step: { kind: 'paused' } }]).success).toBe(false);

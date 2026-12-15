@@ -4,13 +4,13 @@
 // (`pr.merge`, enqueue_stack DIRECT_MERGE from the PR at its top), but waits for nothing short of auto-merge: here,
 // CarbonLayer waits. The same runner merges a stack, or a PR alone, when it is ready ("Merge when ready", a stack merge
 // `whenReady`) wherever GitHub will not turn its own auto-merge on (mergeWhenReady): it waits as long as it takes,
-// through whatever its author can still fix; a stack GitHub does not know (Graphite's comment, or the branches) it
-// merges one PR at a time from the bottom, each into the trunk once GitHub has moved it there (`oneAtATime`). GitHub's
-// stack merge takes a stack that is only behind its base as it is, so CarbonLayer rebases one only where GitHub says it
-// must be rebased, or, with the dialog's tick, behind its base too (otherwise it would force-push every branch and run
-// the checks again for nothing). A stack merge lives in storage.local (STACK_MERGES), so a restarted worker or browser
-// carries on with it, and moves a step at a time (advanceStackMerge), asking GitHub through a github.com tab's content
-// script.
+// through whatever its author can still fix; a PR off the trunk, of a stack GitHub does not know (Graphite's comment, or
+// the branches) or of a native stack without the PRs below it, it merges alone once GitHub has moved it onto the trunk
+// (`oneAtATime`), each PR its own merge, so the PRs below it merge first. GitHub's stack merge takes a stack that is
+// only behind its base as it is, so CarbonLayer rebases one only where GitHub says it must be rebased, or, with the
+// dialog's tick, behind its base too (otherwise it would force-push every branch and run the checks again for nothing).
+// A stack merge lives in storage.local (STACK_MERGES), so a restarted worker or browser carries on with it, and moves a
+// step at a time (advanceStackMerge), asking GitHub through a github.com tab's content script.
 
 import { z } from 'zod/mini';
 import { mergeMethodSchema, repoRefSchema, type StackReadiness } from './model';
@@ -161,8 +161,10 @@ export async function advanceStackMerge(merge: StackMerge, github: GitHubThrough
         const header = await github.ask('pr.fetchHeader', merging);
         if (header.state === 'MERGED') return { ...merge, trouble: null, step: onceMerged };
         if (step.sentAt === null) {
-          // GitHub's merge has no head guard; `pr.merge` checks the head is still the one waited for.
+          // GitHub's merge has no head guard; `pr.merge` checks the head is still the one waited for. A merge of a PR
+          // whose head the viewer did not see (armed from a PR above it) merges the head it last looked at, and looks first.
           const expectedHeadOid = merge.heads?.[String(merging.number)] ?? merge.expectedHeadOid;
+          if (expectedHeadOid === undefined) return { ...merge, trouble: null, step: { kind: 'waiting', for: null } };
           try {
             await github.ask('pr.merge', { prId: header.id, method: merge.method, expectedHeadOid, ...(merge.commit && { commit: merge.commit }) });
           } catch (error) {
@@ -285,10 +287,11 @@ export function isUnderWay(merge: StackMerge): boolean {
 
 /**
  * Turns "Merge when ready" on for a PR, merging `merging`: in a GitHub-native stack its open PRs from the bottom
- * through this one; in a stack GitHub does not know, those too where this PR is not on the trunk, one at a time
- * (`oneAtATime`); else this PR alone. One at a time, CarbonLayer merges them itself at once: GitHub's auto-merge would
- * merge this PR into its base, the branch of the PR below it, and leave those below open. Otherwise GitHub's own
- * auto-merge first (`pr.setAutoMerge`, its stack auto-merge in a native stack). Where GitHub refuses it as not ready
+ * through this one, or this PR alone once those below it have merged (`oneAtATime`); in a stack GitHub does not know,
+ * this PR alone, once it is on the trunk where it is not yet (`oneAtATime`); else this PR alone. One at a time,
+ * CarbonLayer merges it itself at once: GitHub's auto-merge would merge this PR into its base, the branch of the PR
+ * below it, and GitHub's stack auto-merge would merge those below with it. Otherwise GitHub's own auto-merge first
+ * (`pr.setAutoMerge`, its stack auto-merge in a native stack). Where GitHub refuses it as not ready
  * yet (isGitHubNotReadyYet), as while it finishes another operation on the stack ("Another stack operation is in
  * progress. Please try again."), it is asked again (askUntilGitHubIsReady) for 3 minutes from that first refusal
  * (`onBusy`, in GitHub's words). Where GitHub will not turn it on, whatever it answers (a draft, a PR that can merge
@@ -326,6 +329,43 @@ export async function mergeWhenReady(
   }
   await source.startStackMerge({ ...merging, ignoreOptionalChecks: true, rebaseFirst: false, whenReady: true });
   return 'carbonlayer';
+}
+
+/**
+ * What carries on of CarbonLayer's own "Merge when ready" for several PRs once it is turned off for one of them, as it
+ * is each PR's own: one an earlier build armed for a stack GitHub does not know, one at a time, merges the others as it
+ * did, the PRs above that one waiting until it has merged by other means and GitHub has moved them onto the trunk; a
+ * native stack's merges as one through GitHub's stack merge from its top, which would merge that PR with those below it,
+ * so the PRs below it keep merging as one, from the PR right below it, and those above it go on one at a time.
+ */
+export function mergesLeftWithout(merge: StackMerge, number: number): StackMergeRequest[] {
+  const at = merge.prs.findIndex((pr) => pr.number === number);
+  const parts = merge.oneAtATime
+    ? [{ prs: merge.prs.filter((pr) => pr.number !== number), oneAtATime: true }]
+    : [
+        { prs: merge.prs.slice(0, at), oneAtATime: false },
+        { prs: merge.prs.slice(at + 1), oneAtATime: true },
+      ];
+  return parts.flatMap(({ prs, oneAtATime }): StackMergeRequest[] => {
+    const top = prs.at(-1);
+    if (!top) return [];
+    // The head the viewer saw is that of the PR it merged from; of another, the one it last looked at, if it looked.
+    const expectedHeadOid = top.number === merge.number ? merge.expectedHeadOid : merge.heads?.[String(top.number)];
+    return [
+      {
+        repo: merge.repo,
+        number: top.number,
+        prs,
+        trunk: merge.trunk,
+        method: merge.method,
+        ...(expectedHeadOid !== undefined && { expectedHeadOid }),
+        ignoreOptionalChecks: merge.ignoreOptionalChecks,
+        rebaseFirst: merge.rebaseFirst,
+        whenReady: true,
+        ...(oneAtATime && { oneAtATime: true }),
+      },
+    ];
+  });
 }
 
 /** Whether GitHub refused a request because it is not ready for it yet (NOT_READY_YET): the same request may go again. */
@@ -436,9 +476,10 @@ export const stackMergeRequestSchema = z.object({
   commit: z.optional(mergeCommit),
   /**
    * The head of the PR it merges from as the viewer saw it: one pushed since stops the dialog's merge before anything is
-   * sent (merging when ready waits through new commits).
+   * sent (merging when ready waits through new commits). Absent where merging when ready was armed for a PR from the
+   * page of a PR above it, whose head the viewer did not see: it merges the head it last looked at.
    */
-  expectedHeadOid: z.string(),
+  expectedHeadOid: z.optional(z.string()),
   /** "Ignore optional CI status checks during merge process": unticked, every check must finish successfully too. */
   ignoreOptionalChecks: z.boolean(),
   /**
@@ -456,10 +497,12 @@ export const stackMergeRequestSchema = z.object({
    */
   whenReady: z.boolean(),
   /**
-   * Merging when ready a PR of a stack GitHub does not know (Graphite's comment, or the branches) that is not on the
-   * trunk: `prs` merge one at a time, the lowest open one first, each into the trunk once GitHub has moved it there, by
-   * its own checks and GitHub's verdict on it alone (whatTheStackWaitsFor). Absent in a merge that merges as one, and in
-   * those an earlier build stored.
+   * Merging when ready a PR that is not on the trunk, of a stack GitHub does not know (Graphite's comment, or the
+   * branches), or of a native stack without the open PRs below it: `prs` merge one at a time, the lowest open one first,
+   * each into the trunk once GitHub has moved it there, by its own checks and GitHub's verdict on it alone
+   * (whatTheStackWaitsFor). "Merge when ready" arms one for each PR alone, whose `prs` is that PR; an earlier build armed
+   * one for the open PRs from the bottom of its line through it. Absent in a merge that merges as one, and in those an
+   * earlier build still stored.
    */
   oneAtATime: z.optional(z.literal(true)),
 });

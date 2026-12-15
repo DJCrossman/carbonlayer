@@ -1,0 +1,38 @@
+/* "Merge when ready" turned on above open PRs (MergeWhenReadyDialog.tsx): a .pr-dialog listing them, a PR to a row,
+   then its three buttons. */
+
+.pr-dialog.merge-when-ready { width: 520px; }
+
+.merge-when-ready-prs {
+  margin: 0 0 14px;
+  padding: 0;
+  border: 1px solid var(--gg-border-muted);
+  border-radius: var(--gg-radius);
+  list-style: none;
+}
+.merge-when-ready-pr {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 7px 10px;
+}
+.merge-when-ready-pr + .merge-when-ready-pr { border-top: 1px solid var(--gg-border-muted); }
+.merge-when-ready-pr-title {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* As the stack card's row says it. */
+.merge-when-ready-pr-tag {
+  flex: none;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.merge-when-ready-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
